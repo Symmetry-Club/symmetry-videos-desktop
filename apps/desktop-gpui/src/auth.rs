@@ -263,11 +263,10 @@ impl SignInSession {
     }
 
     /// Accepts callbacks without `state` for this attempt, for a server that
-    /// does not return it. Never applies to the official server.
+    /// does not return it. Symmetry Videos: the default server is ours and is
+    /// probed like any other (`sign_in.rs`), so this applies to it too.
     pub fn accept_callbacks_without_state(&self) {
-        if self.custom_server.is_some() {
-            self.callback.state_optional.store(true, Ordering::Release);
-        }
+        self.callback.state_optional.store(true, Ordering::Release);
     }
 
     pub fn mark_completed(&self) {
@@ -1402,7 +1401,7 @@ mod tests {
         };
         let official = session(None);
         official.accept_callbacks_without_state();
-        assert!(!official.callback.state_optional.load(Ordering::Acquire));
+        assert!(official.callback.state_optional.load(Ordering::Acquire));
         let custom = session(Some("http://localhost:3000".into()));
         custom.accept_callbacks_without_state();
         assert!(custom.callback.state_optional.load(Ordering::Acquire));
