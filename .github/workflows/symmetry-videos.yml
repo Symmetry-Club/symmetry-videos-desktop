@@ -76,7 +76,7 @@ jobs:
       - uses: ./.github/actions/setup-rust-cache
         with:
           target: ${{ env.TARGET }}
-          prefix-key: v1-sv-${{ matrix.name }}
+          prefix-key: v2-sv-${{ matrix.name }}
           save-cache: true
           cache-on-failure: true
           workspaces: |
