@@ -10,6 +10,8 @@ Changes from upstream:
 - name «Symmetry Videos», Symmetry icon, identifier `club.symmetry.videos` instead of `so.cap.desktop`, so it never
   replaces or shares data with an official Cap install;
 - automatic updates from Cap's CrabNebula feed turned off (`apps/desktop-gpui/src/updates.rs`, `tauri.conf.json`);
+- sign-in probes the default server for `state` support like any other server, since ours does not return it
+  (`apps/desktop-gpui/src/sign_in.rs`);
 - one build workflow, `.github/workflows/symmetry-videos.yml` (upstream workflows removed).
 
 Downloads and install steps: https://videos.symmetry.club/app

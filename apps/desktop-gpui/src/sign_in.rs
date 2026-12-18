@@ -111,7 +111,13 @@ impl SignIn {
         let timeout = cx.background_executor().timer(auth::SIGN_IN_TIMEOUT);
         let browser_url = url.clone();
         let task = cx.spawn(async move |this, cx| {
-            if let Some(server) = session.custom_server().map(str::to_string) {
+            // Symmetry Videos: the default server is ours, not Cap's, and may not
+            // return `state`; probe it like any other server.
+            let server = session
+                .custom_server()
+                .map(str::to_string)
+                .unwrap_or_else(auth::server_url);
+            {
                 let probe_server = server.clone();
                 let support = gpui_tokio::Tokio::spawn(cx, async move {
                     auth::probe_sign_in_state(&probe_server).await
