@@ -1,0 +1,248 @@
+name: symmetry-videos
+
+# Builds Symmetry Videos (Symmetry's edition of the Cap desktop app) for
+# macOS (Apple Silicon and Intel), Windows (NSIS) and Linux (AppImage) and
+# attaches the installers to a GitHub release. Manual only.
+
+on:
+  workflow_dispatch:
+    inputs:
+      release:
+        description: "Release tag to create or update with the installers (empty: artifacts only)"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+env:
+  SERVER_URL: https://videos.symmetry.club
+  MAC_IDENTITY: "Developer ID Application: SymmetryClub LLC (ZGLR65S5X6)"
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { target: aarch64-apple-darwin, runner: macos-14, name: mac-arm64 }
+          - { target: x86_64-apple-darwin, runner: macos-14, name: mac-intel }
+          - { target: x86_64-pc-windows-msvc, runner: windows-2022, name: windows }
+          - { target: x86_64-unknown-linux-gnu, runner: ubuntu-22.04, name: linux }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 300
+    env:
+      TARGET: ${{ matrix.target }}
+      BUNDLE: apps/desktop-gpui/target/${{ matrix.target }}/release/bundle
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux desktop dependencies
+        if: runner.os == 'Linux'
+        uses: ./.github/actions/install-desktop-deps
+
+      - name: Import Developer ID certificate (macOS)
+        if: runner.os == 'macOS'
+        shell: bash
+        env:
+          P12: ${{ secrets.MAC_DEVELOPER_ID_P12 }}
+          P12_PASSWORD: ${{ secrets.MAC_DEVELOPER_ID_P12_PASSWORD }}
+          ASC_KEY: ${{ secrets.ASC_KEY_P8 }}
+        run: |
+          set -euo pipefail
+          KC="$RUNNER_TEMP/build.keychain"
+          KP="$(openssl rand -hex 16)"
+          security create-keychain -p "$KP" "$KC"
+          security set-keychain-settings -lut 21600 "$KC"
+          security unlock-keychain -p "$KP" "$KC"
+          echo "$P12" | base64 --decode > "$RUNNER_TEMP/cert.p12"
+          security import "$RUNNER_TEMP/cert.p12" -k "$KC" -P "$P12_PASSWORD" -T /usr/bin/codesign -T /usr/bin/productsign
+          rm "$RUNNER_TEMP/cert.p12"
+          security list-keychains -d user -s "$KC" $(security list-keychains -d user | tr -d '"')
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KP" "$KC" > /dev/null
+          security find-identity -v -p codesigning "$KC"
+          printf '%s' "$ASC_KEY" > "$RUNNER_TEMP/api.p8"
+          echo "APPLE_KEYCHAIN=$KC" >> "$GITHUB_ENV"
+          echo "APPLE_SIGNING_IDENTITY=$MAC_IDENTITY" >> "$GITHUB_ENV"
+
+      - name: Rust setup
+        uses: dtolnay/rust-toolchain@1.88.0
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: ./.github/actions/setup-rust-cache
+        with:
+          target: ${{ matrix.target }}
+          prefix-key: v1-sv-${{ matrix.runner }}
+          save-cache: true
+          cache-on-failure: true
+          workspaces: |
+            . -> target
+            apps/desktop-gpui -> target
+
+      - uses: ./.github/actions/setup-js
+
+      - name: Create .env
+        shell: bash
+        run: |
+          {
+            echo "appVersion=$(sed -n 's/^version = "\(.*\)"$/\1/p' apps/desktop-gpui/Cargo.toml | head -n1)"
+            echo "VITE_ENVIRONMENT=production"
+            echo "NEXT_PUBLIC_WEB_URL=$SERVER_URL"
+            echo "NEXTAUTH_URL=$SERVER_URL"
+            echo "VITE_SERVER_URL=$SERVER_URL"
+            echo "RUST_TARGET_TRIPLE=$TARGET"
+          } >> .env
+
+      - name: Run cap-setup
+        shell: bash
+        run: bun run cap-setup
+        env:
+          RUST_TARGET_TRIPLE: ${{ matrix.target }}
+
+      - name: Stage PipeWire headers (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          dir="$(bash scripts/stage-pipewire-headers.sh "$RUNNER_TEMP/pipewire-headers")"
+          echo "PKG_CONFIG_PATH=$dir${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}" >> "$GITHUB_ENV"
+
+      - name: Increase swap space (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          sudo swapoff /mnt/swapfile 2>/dev/null || true
+          sudo rm -f /mnt/swapfile
+          sudo fallocate -l 16G /mnt/swapfile
+          sudo chmod 600 /mnt/swapfile
+          sudo mkswap /mnt/swapfile
+          sudo swapon /mnt/swapfile
+
+      - name: Increase pagefile size (Windows)
+        if: runner.os == 'Windows'
+        uses: al-cheb/configure-pagefile-action@a3b6ebd6b634da88790d9c58d4b37a7f4a7b8708 # v1.4
+        with:
+          minimum-size: 16GB
+          maximum-size: 24GB
+          disk-root: "D:"
+
+      - name: Build sidecars
+        shell: bash
+        env:
+          CARGO_PROFILE_RELEASE_DEBUG: "0"
+          CARGO_PROFILE_RELEASE_STRIP: symbols
+        run: ./scripts/build-desktop-binaries.sh "$TARGET"
+
+      - name: Build fallback libva (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/fallback-libva"
+          mkdir -p "$out"
+          docker run --rm \
+            --volume "${{ github.workspace }}/scripts:/scripts:ro" \
+            --volume "$out:/out" \
+            ubuntu:22.04@sha256:b682e31336cc8e0a73ed91ab32b7a95e32591c5ff09994490a20accf9b3600f9 \
+            bash -c 'set -euo pipefail
+              export DEBIAN_FRONTEND=noninteractive
+              apt-get -o Acquire::Retries=4 update -qq
+              apt-get -o Acquire::Retries=4 install -y -qq --no-install-recommends \
+                build-essential ca-certificates curl dpkg-dev debhelper meson ninja-build pkg-config \
+                libdrm-dev libgl-dev libwayland-dev libx11-dev libx11-xcb-dev libxcb-dri3-dev \
+                libxcb1-dev libxext-dev libxfixes-dev > /dev/null
+              dir="$(bash /scripts/build-fallback-libva.sh /tmp/libva | tail -n1)"
+              cp -a "$dir"/libva.so.2* "$dir"/libva-drm.so.2* /out/'
+          echo "CAP_APPIMAGE_LIBVA_DIR=$out" >> "$GITHUB_ENV"
+
+      - name: Build app and installer
+        shell: bash
+        env:
+          CI: false
+          LD_LIBRARY_PATH: ${{ runner.os == 'Linux' && format('{0}/apps/desktop-gpui/target/{1}/release:{0}/target/native-deps/lib', github.workspace, matrix.target) || '' }}
+          APPLE_API_ISSUER: ${{ runner.os == 'macOS' && secrets.ASC_ISSUER_ID || '' }}
+          APPLE_API_KEY: ${{ runner.os == 'macOS' && secrets.ASC_KEY_ID || '' }}
+          APPLE_API_KEY_PATH: ${{ runner.os == 'macOS' && format('{0}/api.p8', runner.temp) || '' }}
+          RUST_TARGET_TRIPLE: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          case "$RUNNER_OS" in
+            Linux)
+              node scripts/bundle-gpui.mjs "$TARGET" --bundles appimage
+              node --input-type=module -e '
+                import { readdirSync } from "node:fs";
+                import { finalizeLinuxAppImage } from "./scripts/finalize-linux-appimage.mjs";
+                const dir = process.env.BUNDLE + "/appimage";
+                const images = readdirSync(dir).filter((f) => f.endsWith(".AppImage"));
+                if (images.length !== 1) throw new Error("expected one AppImage, found " + images);
+                await finalizeLinuxAppImage(dir + "/" + images[0], { webview: false, unsigned: true });
+              '
+              ;;
+            macOS) node scripts/bundle-gpui.mjs "$TARGET" --bundles app,dmg ;;
+            Windows) node scripts/bundle-gpui.mjs "$TARGET" --bundles nsis ;;
+          esac
+
+      - name: Notarize disk image (macOS)
+        if: runner.os == 'macOS'
+        shell: bash
+        env:
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+        run: |
+          set -euo pipefail
+          dmg="$(find "$BUNDLE/dmg" -maxdepth 1 -name '*.dmg' -print -quit)"
+          codesign --force --sign "$MAC_IDENTITY" --keychain "$APPLE_KEYCHAIN" --timestamp "$dmg"
+          xcrun notarytool submit "$dmg" --key "$RUNNER_TEMP/api.p8" --key-id "$ASC_KEY_ID" --issuer "$ASC_ISSUER_ID" --wait --timeout 30m
+          xcrun stapler staple "$dmg"
+          spctl --assess --type open --context context:primary-signature -v "$dmg"
+          app="$(find "$BUNDLE/macos" -maxdepth 1 -name '*.app' -print -quit)"
+          spctl --assess --type execute -v "$app"
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$app/Contents/Info.plist"
+
+      - name: Collect installer
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          case "${{ matrix.name }}" in
+            mac-arm64) cp "$(find "$BUNDLE/dmg" -name '*.dmg' | head -n1)" "out/Symmetry-Videos-mac-apple-silicon.dmg" ;;
+            mac-intel) cp "$(find "$BUNDLE/dmg" -name '*.dmg' | head -n1)" "out/Symmetry-Videos-mac-intel.dmg" ;;
+            windows) cp "$(find "$BUNDLE/nsis" -name '*-setup.exe' | head -n1)" "out/Symmetry-Videos-windows-setup.exe" ;;
+            linux) cp "$(find "$BUNDLE/appimage" -name '*.AppImage' | head -n1)" "out/Symmetry-Videos-linux-x86_64.AppImage" ;;
+          esac
+          ls -la out
+          # The build must point at Symmetry's server and not at Cap's updater.
+          case "$RUNNER_OS" in
+            Windows) bin="apps/desktop-gpui/target/$TARGET/release/Cap.exe" ;;
+            *) bin="apps/desktop-gpui/target/$TARGET/release/Cap" ;;
+          esac
+          grep -c "videos.symmetry.club" "$bin"
+          grep -c "club.symmetry.videos" "$bin"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.name }}
+          path: out/*
+          if-no-files-found: error
+
+  release:
+    needs: build
+    if: ${{ always() && inputs.release != '' }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: out
+          merge-multiple: true
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.release }}
+        run: |
+          set -euo pipefail
+          ls -la out
+          gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1 || \
+            gh release create "$TAG" -R "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "Symmetry Videos $TAG" \
+              --notes "Symmetry Videos desktop, built from this repository (AGPL-3.0, based on CapSoftware/Cap cap-v0.7.1). Downloads and install steps: https://videos.symmetry.club/app"
+          gh release upload "$TAG" -R "$GITHUB_REPOSITORY" --clobber out/*
