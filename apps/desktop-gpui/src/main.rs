@@ -498,6 +498,19 @@ fn main() {
             std::env::remove_var("WAYLAND_DISPLAY");
         }
     }
+    #[cfg(target_os = "linux")]
+    let forced_wayland_session = linux_display::session_type_needs_wayland(
+        std::env::var_os("WAYLAND_DISPLAY").as_deref(),
+        std::env::var("XDG_SESSION_TYPE").ok().as_deref(),
+    );
+    #[cfg(target_os = "linux")]
+    if forced_wayland_session {
+        // Symmetry Videos: gpui uses Wayland here; make capture agree
+        // (`linux_display::session_type_needs_wayland`).
+        unsafe {
+            std::env::set_var("XDG_SESSION_TYPE", "wayland");
+        }
+    }
 
     // The AppImage CLI launcher re-enters the AppImage with `--cap-cli`; hand
     // it to the bundled CLI before logging, single-instance or the GUI start.
@@ -523,6 +536,10 @@ fn main() {
             wayland_display = %wayland_display.to_string_lossy(),
             "WAYLAND_DISPLAY names no running compositor; using the X display"
         );
+    }
+    #[cfg(target_os = "linux")]
+    if forced_wayland_session {
+        tracing::info!("XDG_SESSION_TYPE set to wayland to match gpui's Wayland windows");
     }
 
     single_instance::acquire();

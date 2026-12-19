@@ -43,10 +43,35 @@ pub fn stale_wayland_display() -> Option<OsString> {
     nothing_listens(&path).then_some(display)
 }
 
+/// Symmetry Videos: gpui opens Wayland windows whenever `WAYLAND_DISPLAY` is
+/// set, but capture (`uses_wayland`, `prefers_wayland_portal`) reads
+/// `XDG_SESSION_TYPE` too, and Omarchy's launcher starts apps without it. The
+/// two then disagree and Studio refuses to start ("requires an X11 window"),
+/// so the session type is made to say what gpui will use.
+pub fn session_type_needs_wayland(
+    wayland_display: Option<&OsStr>,
+    session: Option<&str>,
+) -> bool {
+    wayland_display.is_some_and(|display| !display.is_empty())
+        && !session.is_some_and(|session| session.eq_ignore_ascii_case("wayland"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::os::unix::net::UnixListener;
+
+    #[test]
+    fn the_session_type_follows_the_wayland_display_gpui_uses() {
+        let wayland = Some(OsStr::new("wayland-1"));
+        assert!(session_type_needs_wayland(wayland, None));
+        assert!(session_type_needs_wayland(wayland, Some("x11")));
+        assert!(session_type_needs_wayland(wayland, Some("tty")));
+        assert!(!session_type_needs_wayland(wayland, Some("wayland")));
+        assert!(!session_type_needs_wayland(wayland, Some("Wayland")));
+        assert!(!session_type_needs_wayland(Some(OsStr::new("")), None));
+        assert!(!session_type_needs_wayland(None, Some("x11")));
+    }
 
     #[test]
     fn display_names_resolve_in_the_runtime_dir_unless_absolute() {
