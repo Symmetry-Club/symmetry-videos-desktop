@@ -1,0 +1,177 @@
+# Symmetry Videos: smoke test of the published installers on GitHub's Mac and
+# Windows runners. Installs the release asset, checks signing, signs in to
+# videos.symmetry.club with a temporary key (SV_SMOKE_API_KEY), records a few
+# seconds with the bundled `cap` CLI, uploads it, and opens the app to take a
+# screenshot. Logs and screenshots are uploaded encrypted (SV_SMOKE_PASS),
+# because this repository is public.
+name: symmetry-videos-smoke
+
+on:
+  workflow_dispatch:
+    inputs:
+      release:
+        description: Release tag to test
+        default: v0.7.1
+
+permissions:
+  contents: read
+
+jobs:
+  smoke:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: mac-arm64
+            runner: macos-15
+            asset: Symmetry-Videos-mac-apple-silicon.dmg
+          - name: mac-intel
+            runner: macos-15-intel
+            asset: Symmetry-Videos-mac-intel.dmg
+          - name: windows
+            runner: windows-latest
+            asset: Symmetry-Videos-windows-setup.exe
+    name: smoke (${{ matrix.name }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    env:
+      GH_TOKEN: ${{ github.token }}
+      CAP_API_KEY: ${{ secrets.SV_SMOKE_API_KEY }}
+      CAP_SERVER_URL: https://videos.symmetry.club
+      OUT: ${{ github.workspace }}/out
+    steps:
+      - name: Download installer
+        run: |
+          mkdir -p "$OUT"
+          gh release download "${{ inputs.release }}" -R "${{ github.repository }}" -p "${{ matrix.asset }}"
+          ls -l "${{ matrix.asset }}"
+
+      - name: Install (Mac)
+        if: runner.os == 'macOS'
+        run: |
+          hdiutil attach -nobrowse -quiet -mountpoint /Volumes/SV "${{ matrix.asset }}"
+          ls /Volumes/SV
+          src=$(ls -d /Volumes/SV/*.app | head -1)
+          cp -R "$src" /Applications/
+          app="/Applications/$(basename "$src")"
+          echo "APP=$app" >> "$GITHUB_ENV"
+          echo "APP_BIN=$app/Contents/MacOS/Cap" >> "$GITHUB_ENV"
+          cli=$(find "$app/Contents" -type f -name 'cap*' -perm -u+x | grep -v '\.dylib' | head -1)
+          echo "CLI=$cli" >> "$GITHUB_ENV"
+          echo "app=$app cli=$cli"
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' -c 'Print :CFBundleShortVersionString' "$app/Contents/Info.plist"
+          echo "::group::signing"
+          codesign --verify --deep --strict --verbose=2 "$app" 2>&1 | tail -3
+          codesign -dv "$app" 2>&1 | grep -E 'Authority|TeamIdentifier|Identifier=' || true
+          spctl -a -vv -t exec "$app" 2>&1 || true
+          xcrun stapler validate "$app" 2>&1 || true
+          echo "::endgroup::"
+          # Grant capture to the app and its CLI, as a user would in System Settings.
+          db="/Library/Application Support/com.apple.TCC/TCC.db"
+          now=$(date +%s)
+          for svc in kTCCServiceScreenCapture kTCCServiceMicrophone kTCCServiceCamera; do
+            for client in "club.symmetry.videos:0" "$cli:1" "/bin/bash:1"; do
+              id=${client%:*}; type=${client##*:}
+              sudo sqlite3 "$db" "INSERT OR REPLACE INTO access VALUES('$svc','$id',$type,2,4,1,NULL,NULL,0,'UNUSED',NULL,0,$now,NULL,NULL,'UNUSED',0);" 2>&1 || echo "tcc insert failed for $svc $id"
+            done
+          done
+
+      - name: Install (Windows)
+        if: runner.os == 'Windows'
+        run: |
+          ./"${{ matrix.asset }}" //S &
+          wait
+          sleep 10
+          exe=$(find "$LOCALAPPDATA" "/c/Program Files" -iname 'Cap.exe' 2>/dev/null | head -1)
+          [ -n "$exe" ] || { echo "Cap.exe not found"; find "$LOCALAPPDATA" -maxdepth 2 -iname '*symmetry*'; exit 1; }
+          dir=$(dirname "$exe")
+          ls "$dir"
+          cli=$(ls "$dir"/cap*.exe 2>/dev/null | grep -iv '/Cap.exe$' | head -1)
+          echo "APP_BIN=$exe" >> "$GITHUB_ENV"
+          echo "CLI=$cli" >> "$GITHUB_ENV"
+          echo "exe=$exe cli=$cli"
+          powershell -NoProfile -Command "Get-AuthenticodeSignature '$(cygpath -w "$exe")' | Format-List Status,StatusMessage" || true
+
+      - name: CLI against videos.symmetry.club
+        run: |
+          set +e
+          "$CLI" --version
+          "$CLI" doctor 2>&1 | tail -40
+          echo "::group::targets"
+          "$CLI" targets screens 2>&1 | tee "$OUT/screens.txt"
+          "$CLI" targets cameras 2>&1
+          "$CLI" targets mics 2>&1
+          echo "::endgroup::"
+          echo "::group::account"
+          "$CLI" caps list --format json > "$OUT/caps-before.json" 2>&1; echo "caps list exit=$?"
+          head -c 300 "$OUT/caps-before.json"; echo
+          echo "::endgroup::"
+
+      - name: Record and upload with the CLI
+        run: |
+          set +e
+          screen=$("$CLI" targets screens --format json 2>/dev/null | python3 -c "import json,sys; d=json.load(sys.stdin); d=d.get('screens',d) if isinstance(d,dict) else d; print(d[0]['id'])" 2>/dev/null)
+          echo "screen=$screen"
+          "$CLI" record --screen "$screen" --duration 6 --no-automations --path "$OUT/smoke.cap" 2>&1 | tail -20
+          echo "record exit=${PIPESTATUS[0]}"
+          ls -R "$OUT/smoke.cap" 2>/dev/null | head -30
+          "$CLI" upload "$OUT/smoke.cap" --export --name "CI smoke ${{ matrix.name }}" --format json > "$OUT/upload.json" 2>&1
+          echo "upload exit=$?"
+          python3 -c "import json;d=json.load(open('$OUT/upload.json'));print({k:v for k,v in d.items() if k in ('id','videoId','link','url','shareUrl')})" 2>/dev/null || tail -c 600 "$OUT/upload.json"
+
+      - name: Open the app signed in and take a screenshot
+        run: |
+          set +e
+          python3 - <<'EOF'
+          import json, os, pathlib, sys
+          if sys.platform == "darwin":
+              base = pathlib.Path.home() / "Library/Application Support"
+          else:
+              base = pathlib.Path(os.environ["APPDATA"])
+          d = base / "club.symmetry.videos"
+          d.mkdir(parents=True, exist_ok=True)
+          store = {
+              "auth": {"secret": {"api_key": os.environ["CAP_API_KEY"]}, "user_id": "wwwhbxqz9sjsd73", "plan": None},
+              "general_settings": {"hasCompletedStartup": True, "hasCompletedOnboarding": True},
+          }
+          (d / "store").write_text(json.dumps(store))
+          print("store written to", d)
+          EOF
+          if [ "$RUNNER_OS" = macOS ]; then
+            (env -u CAP_API_KEY -u CAP_SERVER_URL "$APP_BIN" > "$OUT/app-stdout.txt" 2>&1 &)
+          else
+            (env -u CAP_API_KEY -u CAP_SERVER_URL "$APP_BIN" > "$OUT/app-stdout.txt" 2>&1 &)
+          fi
+          sleep 40
+          if [ "$RUNNER_OS" = macOS ]; then
+            pgrep -lf "Contents/MacOS/Cap" && echo "app running" || echo "APP NOT RUNNING"
+            screencapture -x "$OUT/app.png"
+          else
+            tasklist | grep -i '^Cap.exe' && echo "app running" || echo "APP NOT RUNNING"
+            powershell -NoProfile -Command "Add-Type -AssemblyName System.Windows.Forms,System.Drawing; \$b=[System.Windows.Forms.Screen]::PrimaryScreen.Bounds; \$i=New-Object System.Drawing.Bitmap \$b.Width,\$b.Height; \$g=[System.Drawing.Graphics]::FromImage(\$i); \$g.CopyFromScreen(\$b.Location,[System.Drawing.Point]::Empty,\$b.Size); \$i.Save('$(cygpath -w "$OUT")\\app.png')"
+          fi
+          if [ "$RUNNER_OS" = macOS ]; then logs="$HOME/Library/Logs/club.symmetry.videos"; else logs="$LOCALAPPDATA/club.symmetry.videos/logs"; fi
+          mkdir -p "$OUT/logs"; cp -R "$logs"/. "$OUT/logs/" 2>/dev/null
+          echo "::group::app log (warnings and errors)"
+          cat "$OUT"/logs/cap-gpui.log* 2>/dev/null | grep -E ' (WARN|ERROR) |signed|auth|organization|server' | cut -c1-220 | tail -60
+          echo "::endgroup::"
+
+      - name: Upload results (encrypted)
+        if: always()
+        env:
+          SV_SMOKE_PASS: ${{ secrets.SV_SMOKE_PASS }}
+        run: |
+          rm -rf "$OUT/smoke.cap"
+          tar -czf results.tgz -C "$OUT" .
+          openssl enc -aes-256-cbc -pbkdf2 -salt -pass env:SV_SMOKE_PASS -in results.tgz -out "results-${{ matrix.name }}.tgz.enc"
+          rm results.tgz
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: smoke-${{ matrix.name }}
+          path: results-${{ matrix.name }}.tgz.enc
+          retention-days: 3
