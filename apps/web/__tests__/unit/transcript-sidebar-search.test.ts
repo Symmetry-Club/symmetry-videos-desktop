@@ -139,6 +139,9 @@ beforeEach(async () => {
 				videoRef,
 				keepRanges: [{ start: 0, end: 5 }],
 				onDeleteRanges: vi.fn(),
+				onSeek: (time: number) => {
+					video.currentTime = time;
+				},
 			}),
 		);
 	});

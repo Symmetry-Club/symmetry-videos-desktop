@@ -47,6 +47,7 @@ type TranscriptSidebarProps = {
 	videoId: Video.VideoId;
 	videoRef: RefObject<HTMLVideoElement | null>;
 	keepRanges: VideoEditRange[];
+	onSeek: (timeSeconds: number) => void;
 	onDeleteRanges: (ranges: VideoEditRange[]) => void;
 };
 
@@ -226,6 +227,7 @@ export function TranscriptSidebar({
 	videoRef,
 	keepRanges,
 	onDeleteRanges,
+	onSeek,
 }: TranscriptSidebarProps) {
 	const [response, setResponse] = useState<TranscriptResponse | null>(null);
 	const [isRequesting, setIsRequesting] = useState(false);
@@ -329,11 +331,9 @@ export function TranscriptSidebar({
 	const seekToWord = useCallback(
 		(index: number) => {
 			const word = transcript?.words[index];
-			const video = videoRef.current;
-			if (!word || !video) return;
-			video.currentTime = word.startMs / 1000;
+			if (word) onSeek(word.startMs / 1000);
 		},
-		[transcript, videoRef],
+		[onSeek, transcript],
 	);
 
 	const updateSelection = useCallback(

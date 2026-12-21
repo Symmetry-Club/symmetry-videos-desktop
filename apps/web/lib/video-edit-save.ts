@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { db } from "@cap/database";
 import type { getCurrentUser } from "@cap/database/auth/session";
 import { videoEdits, videos, videoUploads } from "@cap/database/schema";
-import type { VideoEditSpec } from "@cap/database/types";
+import type { StoredVideoEditSpec } from "@cap/database/types";
 import { serverEnv } from "@cap/env";
 import { userIsPro } from "@cap/utils";
 import { Storage } from "@cap/web-backend";
@@ -16,43 +16,27 @@ import { isRateLimited, RATE_LIMIT_IDS } from "@/lib/rate-limit";
 import { runPromise } from "@/lib/server";
 import { isStorageObjectNotFound } from "@/lib/storage-not-found";
 import {
+	areStoredEditSpecsEquivalent,
+	composeStoredEditSpecs,
+	createStoredEditSpec,
+	getEditClips,
+	getStoredEditDuration,
+} from "@/lib/video-edit-clips";
+import { VideoEditError } from "@/lib/video-edit-error";
+import { readEditInsert } from "@/lib/video-edit-inserts";
+import {
 	clearPendingEdit,
 	type EditOperation,
 } from "@/lib/video-edit-operation";
 import { getEditSourceKey, isEditSourceKey } from "@/lib/video-edit-processing";
-import {
-	areEditSpecsEquivalent,
-	composeEditSpecs,
-	createIdentityEditSpec,
-	getEditSpecOutputDuration,
-	normalizeKeepRanges,
-} from "@/lib/video-edits";
+import { createIdentityEditSpec, normalizeKeepRanges } from "@/lib/video-edits";
 import { decodeStorageVideo } from "@/lib/video-storage";
 import { isAiGenerationEnabled } from "@/utils/flags";
 import { editVideoWorkflow } from "@/workflows/edit-video";
 
-export type VideoEditErrorCode =
-	| "unauthorized"
-	| "pro_required"
-	| "not_found"
-	| "forbidden"
-	| "not_editable"
-	| "busy"
-	| "invalid"
-	| "unavailable"
-	| "rate_limited";
+export { VideoEditError };
 
-export class VideoEditError extends Error {
-	constructor(
-		readonly code: VideoEditErrorCode,
-		message: string,
-	) {
-		super(message);
-		this.name = "VideoEditError";
-	}
-}
-
-type EditUser = NonNullable<Awaited<ReturnType<typeof getCurrentUser>>>;
+export type EditUser = NonNullable<Awaited<ReturnType<typeof getCurrentUser>>>;
 
 const ACTIVE_UPLOAD_PHASES = new Set([
 	"uploading",
@@ -113,7 +97,7 @@ async function markEditProcessing({
 }: {
 	video: typeof videos.$inferSelect;
 	sourceKey: string;
-	previousSpec: VideoEditSpec;
+	previousSpec: StoredVideoEditSpec;
 	legacyUpload?: typeof videoUploads.$inferSelect;
 }): Promise<EditOperation> {
 	const startedAt = new Date(Math.floor(Date.now() / 1000) * 1000);
@@ -163,7 +147,7 @@ async function markEditProcessing({
 			.where(eq(videoEdits.videoId, video.id))
 			.for("update");
 		if (
-			!areEditSpecsEquivalent(
+			!areStoredEditSpecsEquivalent(
 				currentEdit?.editSpec ??
 					createIdentityEditSpec(
 						current.duration ?? previousSpec.sourceDuration,
@@ -220,7 +204,7 @@ async function assertEditBudget(user: EditUser) {
 	}
 }
 
-async function loadEditableVideo(
+export async function loadEditableVideo(
 	user: EditUser,
 	videoId: Video.VideoId,
 	recoverLegacy = false,
@@ -285,10 +269,47 @@ async function loadEditableVideo(
 	return { user, video, legacyUpload: undefined };
 }
 
+const MAX_EDIT_CLIPS = 500;
+
+/** The edit asked for, held to what the video and its inserted files contain. */
+async function resolveRequestedEdit(
+	video: typeof videos.$inferSelect,
+	editSpec: StoredVideoEditSpec,
+	currentDuration: number,
+) {
+	if (editSpec.version === 1)
+		return normalizeKeepRanges(editSpec.keepRanges, currentDuration);
+
+	if (editSpec.clips.length > MAX_EDIT_CLIPS)
+		throw new VideoEditError("invalid", "The edit has too many clips");
+	const insertIds = new Set(
+		editSpec.clips.flatMap((clip) => clip.insertId ?? []),
+	);
+	const durations = new Map<string, number>();
+	for (const insertId of insertIds) {
+		const insert = await readEditInsert(video, insertId);
+		durations.set(insertId, insert.duration);
+	}
+	return createStoredEditSpec(
+		editSpec.clips.map((clip) => {
+			const limit =
+				clip.insertId === null
+					? currentDuration
+					: (durations.get(clip.insertId) ?? 0);
+			return {
+				insertId: clip.insertId,
+				start: Math.min(clip.start, limit),
+				end: Math.min(clip.end, limit),
+			};
+		}),
+		currentDuration,
+	);
+}
+
 export async function saveVideoEditsAsUser(
 	user: EditUser,
 	videoId: Video.VideoId,
-	editSpec: VideoEditSpec,
+	editSpec: StoredVideoEditSpec,
 ) {
 	const { video } = await loadEditableVideo(user, videoId);
 
@@ -301,14 +322,15 @@ export async function saveVideoEditsAsUser(
 		existingEdit?.editSpec ??
 		createIdentityEditSpec(video.duration ?? editSpec.sourceDuration);
 	const expectedCurrentDuration = existingEdit
-		? getEditSpecOutputDuration(previousSpec)
+		? getStoredEditDuration(previousSpec)
 		: (video.duration ?? editSpec.sourceDuration);
-	const currentOutputSpec = normalizeKeepRanges(
-		editSpec.keepRanges,
+	const currentOutputSpec = await resolveRequestedEdit(
+		video,
+		editSpec,
 		expectedCurrentDuration,
 	);
 
-	if (getEditSpecOutputDuration(currentOutputSpec) <= 0) {
+	if (getStoredEditDuration(currentOutputSpec) <= 0) {
 		throw new VideoEditError(
 			"invalid",
 			"Edit must keep at least one playable range",
@@ -316,10 +338,13 @@ export async function saveVideoEditsAsUser(
 	}
 
 	const normalizedEditSpec = existingEdit
-		? composeEditSpecs(previousSpec, currentOutputSpec)
+		? composeStoredEditSpecs(previousSpec, currentOutputSpec)
 		: currentOutputSpec;
 
-	if (areEditSpecsEquivalent(previousSpec, normalizedEditSpec)) {
+	if (getEditClips(normalizedEditSpec).length > MAX_EDIT_CLIPS)
+		throw new VideoEditError("invalid", "The edit has too many clips");
+
+	if (areStoredEditSpecsEquivalent(previousSpec, normalizedEditSpec)) {
 		revalidatePath(`/s/${videoId}/edit`);
 		return { success: true, skipped: true };
 	}
@@ -348,7 +373,6 @@ export async function saveVideoEditsAsUser(
 				sourceKey,
 				previousSpec,
 				editSpec: normalizedEditSpec,
-				keepRanges: normalizedEditSpec.keepRanges,
 				aiGenerationEnabled,
 				operation,
 			},
@@ -430,9 +454,12 @@ export async function restoreVideoToOriginalAsUser(
 		existingEdit?.editSpec ??
 		createIdentityEditSpec(video.duration ?? sourceDuration);
 	const restoredSpec = createIdentityEditSpec(sourceDuration);
-	if (getEditSpecOutputDuration(restoredSpec) <= 0)
+	if (getStoredEditDuration(restoredSpec) <= 0)
 		throw new Error("Original video is no longer available");
-	if (!legacyUpload && areEditSpecsEquivalent(previousSpec, restoredSpec)) {
+	if (
+		!legacyUpload &&
+		areStoredEditSpecsEquivalent(previousSpec, restoredSpec)
+	) {
 		revalidatePath(`/s/${videoId}/edit`);
 		return { success: true, skipped: true };
 	}
@@ -455,7 +482,6 @@ export async function restoreVideoToOriginalAsUser(
 				sourceKey,
 				previousSpec,
 				editSpec: restoredSpec,
-				keepRanges: restoredSpec.keepRanges,
 				aiGenerationEnabled,
 				operation,
 			},

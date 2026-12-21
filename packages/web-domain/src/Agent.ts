@@ -1341,6 +1341,36 @@ export const AgentUploadCompleteResponse = Schema.Struct({
 	requestId: Schema.String,
 });
 
+export const AgentCapEditState = Schema.Struct({
+	id: VideoId,
+	revision: Schema.String,
+	status: Schema.Literal("ready", "processing", "not_editable"),
+	progress: Schema.NullOr(Schema.Number),
+	message: Schema.NullOr(Schema.String),
+	durationSeconds: Schema.NullOr(Schema.Number),
+	originalDurationSeconds: Schema.NullOr(Schema.Number),
+	hasEdits: Schema.Boolean,
+	clips: Schema.Array(
+		Schema.Struct({
+			source: Schema.Literal("original", "inserted"),
+			insertId: Schema.NullOr(Schema.String),
+			start: Schema.Number,
+			end: Schema.Number,
+		}),
+	),
+	requestId: Schema.String,
+});
+
+export const AgentCapEditInput = Schema.Struct({
+	revision: Schema.String.pipe(Schema.maxLength(64)),
+	cuts: Schema.optional(
+		Schema.Array(Schema.Struct({ start: Schema.Number, end: Schema.Number })),
+	),
+	inserts: Schema.optional(
+		Schema.Array(Schema.Struct({ videoId: VideoId, at: Schema.Number })),
+	),
+});
+
 export const AgentLoomImportInput = Schema.Struct({
 	loomUrl: Schema.String,
 	ownerEmail: Schema.optional(Schema.NullOr(Schema.String)),
@@ -2303,6 +2333,25 @@ export class AgentManagementHttpApi extends HttpApiGroup.make("agentManagement")
 			.setPath(AgentVideoPath)
 			.setPayload(AgentProcessInput)
 			.addSuccess(AgentProcessResponse),
+	)
+	.add(
+		withReadErrors(HttpApiEndpoint.get("getCapEdit", "/caps/:id/edit"))
+			.setPath(AgentVideoPath)
+			.addSuccess(AgentCapEditState)
+			.addError(AgentConflictError),
+	)
+	.add(
+		addMutationErrors(HttpApiEndpoint.post("editCap", "/caps/:id/edit"))
+			.setPath(AgentVideoPath)
+			.setPayload(AgentCapEditInput)
+			.addSuccess(AgentCapEditState),
+	)
+	.add(
+		addMutationErrors(
+			HttpApiEndpoint.post("restoreCapEdit", "/caps/:id/edit/restore"),
+		)
+			.setPath(AgentVideoPath)
+			.addSuccess(AgentCapEditState),
 	)
 	.add(
 		addMutationErrors(

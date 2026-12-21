@@ -10,11 +10,7 @@ import {
 	videos,
 	videoUploads,
 } from "@cap/database/schema";
-import type {
-	VideoEditRange,
-	VideoEditSpec,
-	VideoMetadata,
-} from "@cap/database/types";
+import type { StoredVideoEditSpec, VideoMetadata } from "@cap/database/types";
 import { serverEnv } from "@cap/env";
 import { AwsCredentials } from "@cap/web-backend/src/Aws";
 import { Storage } from "@cap/web-backend/src/Storage/index";
@@ -34,6 +30,11 @@ import { decryptEditTranscriptObject } from "@/lib/edit-transcript-storage";
 import { startAiGeneration } from "@/lib/generate-ai";
 import { transcribeVideo } from "@/lib/transcribe";
 import {
+	getEditClips,
+	getStoredEditDuration,
+	remapOutputTimeThroughStoredEdit,
+} from "@/lib/video-edit-clips";
+import {
 	clearFailedEdit,
 	type EditOperation,
 	getCompletedEdit,
@@ -43,9 +44,9 @@ import {
 	withoutEditProcessing,
 } from "@/lib/video-edit-operation";
 import {
-	getEditSpecOutputDuration,
-	remapCurrentOutputTimeThroughEdit,
-} from "@/lib/video-edits";
+	getEditInsertKey,
+	getEditInsertPrefix,
+} from "@/lib/video-edit-processing";
 import { decodeStorageVideo } from "@/lib/video-storage";
 import { runWorkflowPromise } from "@/lib/workflow-runtime";
 
@@ -53,9 +54,8 @@ interface EditVideoWorkflowPayload {
 	videoId: string;
 	userId: string;
 	sourceKey: string;
-	previousSpec: VideoEditSpec;
-	editSpec: VideoEditSpec;
-	keepRanges: VideoEditRange[];
+	previousSpec: StoredVideoEditSpec;
+	editSpec: StoredVideoEditSpec;
 	aiGenerationEnabled: boolean;
 	operation: EditOperation;
 }
@@ -75,6 +75,8 @@ const MEDIA_SERVER_PRESIGNED_GET_EXPIRES_SECONDS = 3 * 60 * 60;
 const MEDIA_SERVER_PRESIGNED_PUT_EXPIRES_SECONDS = 3 * 60 * 60;
 const MEDIA_SERVER_OUTPUT_VERIFICATION_MAX_ATTEMPTS = 4;
 const MEDIA_SERVER_OUTPUT_VERIFICATION_RETRY_MS = 1000;
+// An unsaved insertion can wait in a browser draft, so its file outlives it.
+const UNUSED_INSERT_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
 const EDIT_TRANSCRIPT_CURRENCY_TOLERANCE_MS = 250;
 
 function getValidDuration(duration: number) {
@@ -158,6 +160,8 @@ export async function editVideoWorkflow(
 			result.metadata,
 			operation,
 		);
+
+		await clearUnusedInserts(videoId, editSpec);
 
 		if (transcriptRemapped) {
 			// Captions were derived from the immutable word transcript, so the
@@ -275,7 +279,7 @@ async function renderVideoEditOnMediaServer(
 ): Promise<EditDispatch> {
 	"use step";
 
-	const { videoId, userId, sourceKey, keepRanges, operation } = payload;
+	const { videoId, userId, sourceKey, editSpec, operation } = payload;
 	const mediaServerUrl = serverEnv().MEDIA_SERVER_URL;
 	const webhookBaseUrl =
 		serverEnv().MEDIA_SERVER_WEBHOOK_URL || serverEnv().WEB_URL;
@@ -301,6 +305,21 @@ async function renderVideoEditOnMediaServer(
 			expiresIn: MEDIA_SERVER_PRESIGNED_GET_EXPIRES_SECONDS,
 		})
 		.pipe(runWorkflowPromise);
+
+	const insertIds = Array.from(
+		new Set(getEditClips(editSpec).flatMap((clip) => clip.insertId ?? [])),
+	);
+	const insertUrls: string[] = [];
+	for (const insertId of insertIds) {
+		insertUrls.push(
+			await bucket
+				.getInternalSignedObjectUrl(
+					getEditInsertKey(video.ownerId, video.id, insertId),
+					{ expiresIn: MEDIA_SERVER_PRESIGNED_GET_EXPIRES_SECONDS },
+				)
+				.pipe(runWorkflowPromise),
+		);
+	}
 
 	const {
 		outputKey,
@@ -389,7 +408,19 @@ async function renderVideoEditOnMediaServer(
 			previewGifPresignedUrl,
 			webhookUrl: webhookUrl.toString(),
 			webhookSecret: webhookSecret || undefined,
-			keepRanges,
+			...(editSpec.version === 2
+				? {
+						insertUrls,
+						clips: editSpec.clips.map((clip) => ({
+							insert:
+								clip.insertId === null
+									? null
+									: insertIds.indexOf(clip.insertId),
+							start: clip.start,
+							end: clip.end,
+						})),
+					}
+				: { keepRanges: editSpec.keepRanges }),
 		});
 	} catch {
 		return { status: "accepted" };
@@ -471,13 +502,13 @@ async function probeVideoOnMediaServer(
 export async function verifyRenderedEditOutput(
 	videoId: string,
 	userId: string,
-	editSpec: VideoEditSpec,
+	editSpec: StoredVideoEditSpec,
 	reportedMetadata: VideoEditRenderResult["metadata"],
 	operation?: EditOperation,
 ): Promise<void> {
 	"use step";
 
-	const expectedDuration = getEditSpecOutputDuration(editSpec);
+	const expectedDuration = getStoredEditDuration(editSpec);
 	if (!isDurationClose(reportedMetadata.duration, expectedDuration)) {
 		throw new Error(
 			`Media server reported edited duration ${reportedMetadata.duration.toFixed(3)}s, expected ${expectedDuration.toFixed(3)}s`,
@@ -604,7 +635,7 @@ async function queueTranscriptionRegeneration(
  */
 async function loadOriginalEditTranscript(
 	video: typeof videos.$inferSelect,
-	editSpec: VideoEditSpec,
+	editSpec: StoredVideoEditSpec,
 ) {
 	const [bucket] = await Storage.getAccessForVideo(
 		decodeStorageVideo(video),
@@ -634,7 +665,7 @@ async function loadOriginalEditTranscript(
 async function rewriteTranscriptObjectsForEdit(
 	video: typeof videos.$inferSelect,
 	transcript: EditTranscript,
-	editSpec: VideoEditSpec,
+	editSpec: StoredVideoEditSpec,
 ) {
 	const [bucket] = await Storage.getAccessForVideo(
 		decodeStorageVideo(video),
@@ -709,7 +740,7 @@ async function readEditCompletion(
 
 function getEditInvalidationCallerReference(
 	videoId: string,
-	editSpec: VideoEditSpec,
+	editSpec: StoredVideoEditSpec,
 ) {
 	const editHash = createHash("sha256")
 		.update(JSON.stringify(editSpec))
@@ -720,7 +751,7 @@ function getEditInvalidationCallerReference(
 
 async function invalidateEditedVideoCache(
 	videoId: string,
-	editSpec: VideoEditSpec,
+	editSpec: StoredVideoEditSpec,
 ): Promise<void> {
 	"use step";
 
@@ -781,8 +812,8 @@ async function invalidateEditedVideoCache(
 export async function saveEditResultAndComplete(
 	videoId: string,
 	sourceKey: string,
-	previousSpec: VideoEditSpec,
-	editSpec: VideoEditSpec,
+	previousSpec: StoredVideoEditSpec,
+	editSpec: StoredVideoEditSpec,
 	metadata: { duration: number; width: number; height: number; fps: number },
 	operation: EditOperation,
 ): Promise<{ transcriptRemapped: boolean }> {
@@ -886,7 +917,7 @@ export async function saveEditResultAndComplete(
 
 			for (const comment of timestampedComments) {
 				if (comment.timestamp === null) continue;
-				const nextTimestamp = remapCurrentOutputTimeThroughEdit(
+				const nextTimestamp = remapOutputTimeThroughStoredEdit(
 					comment.timestamp,
 					previousSpec,
 					editSpec,
@@ -965,6 +996,49 @@ async function completeEditProcessing(
 			await tx.delete(videoUploads).where(eq(videoUploads.videoId, video.id));
 		},
 	);
+}
+
+async function clearUnusedInserts(
+	videoId: string,
+	editSpec: StoredVideoEditSpec,
+): Promise<void> {
+	"use step";
+	try {
+		const [video] = await db()
+			.select()
+			.from(videos)
+			.where(eq(videos.id, Video.VideoId.make(videoId)));
+		if (!video) return;
+		const [bucket] = await Storage.getAccessForVideo(
+			decodeStorageVideo(video),
+		).pipe(runWorkflowPromise);
+		const listed = await bucket
+			.listObjects({ prefix: getEditInsertPrefix(video.ownerId, video.id) })
+			.pipe(runWorkflowPromise);
+		const usedKeys = new Set(
+			getEditClips(editSpec).flatMap((clip) =>
+				clip.insertId === null
+					? []
+					: getEditInsertKey(video.ownerId, video.id, clip.insertId),
+			),
+		);
+		const oldest = Date.now() - UNUSED_INSERT_MAX_AGE_MS;
+		const unused = (listed.Contents ?? []).flatMap((object) =>
+			object.Key &&
+			!usedKeys.has(object.Key) &&
+			object.LastModified &&
+			object.LastModified.getTime() < oldest
+				? [{ Key: object.Key }]
+				: [],
+		);
+		if (unused.length > 0)
+			await bucket.deleteObjects(unused).pipe(runWorkflowPromise);
+	} catch (error) {
+		console.warn(
+			"[editVideoWorkflow] Failed to remove unused inserted videos",
+			error,
+		);
+	}
 }
 
 async function clearEditProcessingState(

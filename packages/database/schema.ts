@@ -44,8 +44,8 @@ import {
 	type DeveloperVideoProcessingState,
 	type DeveloperVideoRendition,
 	type OrganizationDefaultCallToAction,
+	type StoredVideoEditSpec,
 	type VideoCallToAction,
-	type VideoEditSpec,
 	type VideoMetadata,
 } from "./types/index.ts";
 
@@ -760,7 +760,7 @@ export const videoEdits = mysqlTable("video_edits", {
 		.$type<Video.VideoId>()
 		.references(() => videos.id, { onDelete: "cascade" }),
 	sourceKey: varchar("sourceKey", { length: 512 }).notNull(),
-	editSpec: json("editSpec").notNull().$type<VideoEditSpec>(),
+	editSpec: json("editSpec").notNull().$type<StoredVideoEditSpec>(),
 	createdAt: timestamp("createdAt").notNull().defaultNow(),
 	updatedAt: timestamp("updatedAt").notNull().defaultNow().onUpdateNow(),
 });

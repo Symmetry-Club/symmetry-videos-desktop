@@ -103,7 +103,7 @@ async function handlePost(request: Request) {
 		authInfo: {
 			token,
 			clientId: principal.clientId,
-			scopes: ["caps:read"],
+			scopes: principal.scopes,
 			resource: new URL(mcpResource()),
 			extra: { userId: principal.userId },
 		},

@@ -59,6 +59,7 @@ import {
 } from "../lib/media-common";
 import {
 	getTimeoutMs as getEditRenderTimeoutMs,
+	renderComposedVideo,
 	renderEditedVideo,
 } from "../lib/media-edit";
 import {
@@ -288,18 +289,46 @@ const editRangeSchema = z
 		message: "Range end must be greater than start",
 	});
 
-const editSchema = z.object({
-	videoId: z.string(),
-	userId: z.string(),
-	sourceUrl: z.string().url(),
-	outputPresignedUrl: z.string().url(),
-	outputVerificationUrl: z.string().url().optional(),
-	thumbnailPresignedUrl: z.string().url().optional(),
-	previewGifPresignedUrl: z.string().url().optional(),
-	webhookUrl: z.string().url().optional(),
-	webhookSecret: z.string().optional(),
-	keepRanges: z.array(editRangeSchema).min(1),
-});
+const MAX_EDIT_INSERTS = 50;
+
+const editClipSchema = z
+	.object({
+		insert: z.number().int().min(0).nullable(),
+		start: z.number().min(0),
+		end: z.number().min(0),
+	})
+	.refine((clip) => clip.end > clip.start, {
+		message: "Clip end must be greater than start",
+	});
+
+const editSchema = z
+	.object({
+		videoId: z.string(),
+		userId: z.string(),
+		sourceUrl: z.string().url(),
+		outputPresignedUrl: z.string().url(),
+		outputVerificationUrl: z.string().url().optional(),
+		thumbnailPresignedUrl: z.string().url().optional(),
+		previewGifPresignedUrl: z.string().url().optional(),
+		webhookUrl: z.string().url().optional(),
+		webhookSecret: z.string().optional(),
+		keepRanges: z.array(editRangeSchema).min(1).optional(),
+		// Clips in playing order, for an edit that plays inserted files too.
+		clips: z.array(editClipSchema).min(1).optional(),
+		insertUrls: z.array(z.string().url()).max(MAX_EDIT_INSERTS).optional(),
+	})
+	.refine(
+		({ keepRanges, clips }) =>
+			(keepRanges === undefined) !== (clips === undefined),
+		{ message: "Send either keepRanges or clips" },
+	)
+	.refine(
+		({ clips, insertUrls }) =>
+			clips?.every(
+				({ insert }) => insert === null || insert < (insertUrls?.length ?? 0),
+			) ?? true,
+		{ message: "A clip plays a file that is not in insertUrls" },
+	);
 
 function getInstanceId(): string {
 	return process.env.HOSTNAME || `pid-${process.pid}`;
@@ -1769,6 +1798,7 @@ async function editVideoAsync(
 	updateJob(jobId, { abortController });
 	let inputTempFile: TempFileHandle | null = null;
 	let outputTempFile: TempFileHandle | null = null;
+	const insertTempFiles: TempFileHandle[] = [];
 
 	try {
 		updateJob(jobId, {
@@ -1786,6 +1816,13 @@ async function editVideoAsync(
 		);
 		inputTempFile = input;
 		updateJob(jobId, { inputTempFile: input });
+		for (const insertUrl of options.insertUrls ?? []) {
+			insertTempFiles.push(
+				await withJobHeartbeat(jobId, () =>
+					downloadVideoToTemp(insertUrl, ".mp4", signal),
+				),
+			);
+		}
 
 		updateJob(jobId, {
 			phase: "probing",
@@ -1800,11 +1837,21 @@ async function editVideoAsync(
 		const sourceMetadata = await withJobHeartbeat(jobId, () =>
 			probeVideoFile(input.path),
 		);
+		const inserts: { path: string; metadata: VideoMetadata }[] = [];
+		for (const { path } of insertTempFiles) {
+			inserts.push({
+				path,
+				metadata: await withJobHeartbeat(jobId, () => probeVideoFile(path)),
+			});
+		}
 		signal.throwIfAborted();
 		extendJobLifetimeForWork(
 			jobId,
-			getEditRenderTimeoutMs(options.keepRanges),
-			sourceMetadata.fileSize,
+			getEditRenderTimeoutMs(options.clips ?? options.keepRanges ?? []),
+			inserts.reduce(
+				(total, insert) => total + insert.metadata.fileSize,
+				sourceMetadata.fileSize,
+			),
 		);
 
 		updateJob(jobId, {
@@ -1817,28 +1864,37 @@ async function editVideoAsync(
 			await sendWebhook(processingJob);
 		}
 
+		const onProgress = (progress: number, message: string) => {
+			updateJob(jobId, {
+				progress: Math.min(80, 10 + progress * 0.9),
+				message,
+			});
+			const currentJob = getJob(jobId);
+			if (currentJob) {
+				void sendWebhook(currentJob).catch((error) =>
+					console.warn(
+						`[video/edit] Failed to send webhook update for job ${jobId}:`,
+						error,
+					),
+				);
+			}
+		};
 		const output = await withJobHeartbeat(jobId, () =>
-			renderEditedVideo({
-				inputPath: input.path,
-				keepRanges: options.keepRanges,
-				metadata: sourceMetadata,
-				abortSignal: signal,
-				onProgress: (progress, message) => {
-					updateJob(jobId, {
-						progress: Math.min(80, 10 + progress * 0.9),
-						message,
-					});
-					const currentJob = getJob(jobId);
-					if (currentJob) {
-						void sendWebhook(currentJob).catch((error) =>
-							console.warn(
-								`[video/edit] Failed to send webhook update for job ${jobId}:`,
-								error,
-							),
-						);
-					}
-				},
-			}),
+			options.clips
+				? renderComposedVideo({
+						source: { path: input.path, metadata: sourceMetadata },
+						inserts,
+						clips: options.clips,
+						abortSignal: signal,
+						onProgress,
+					})
+				: renderEditedVideo({
+						inputPath: input.path,
+						keepRanges: options.keepRanges ?? [],
+						metadata: sourceMetadata,
+						abortSignal: signal,
+						onProgress,
+					}),
 		);
 		outputTempFile = output;
 		updateJob(jobId, { outputTempFile: output });
@@ -1935,7 +1991,7 @@ async function editVideoAsync(
 			await sendWebhook(updatedJob);
 		}
 	} finally {
-		await cleanupTempFiles([inputTempFile, outputTempFile]);
+		await cleanupTempFiles([inputTempFile, outputTempFile, ...insertTempFiles]);
 	}
 }
 

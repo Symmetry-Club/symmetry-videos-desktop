@@ -97,11 +97,9 @@ import {
 	areViewerDownloadsEnabled,
 	canUserDownloadVideo,
 } from "@/lib/video-download-permissions";
+import { areStoredEditSpecsEquivalent } from "@/lib/video-edit-clips";
 import { isEditSourceKey } from "@/lib/video-edit-processing";
-import {
-	areEditSpecsEquivalent,
-	createIdentityEditSpec,
-} from "@/lib/video-edits";
+import { createIdentityEditSpec } from "@/lib/video-edits";
 import { getVideoViewCount } from "@/lib/video-view-count";
 import { withoutCreatorClient } from "@/lib/viewer-video-metadata";
 import { optionFromTOrFirst } from "@/utils/effect";
@@ -995,7 +993,7 @@ async function AuthorizedContent({
 			.where(eq(videoEdits.videoId, videoId))
 			.then(([videoEditRow]) =>
 				videoEditRow
-					? !areEditSpecsEquivalent(
+					? !areStoredEditSpecsEquivalent(
 							videoEditRow.editSpec,
 							createIdentityEditSpec(videoEditRow.editSpec.sourceDuration),
 						)

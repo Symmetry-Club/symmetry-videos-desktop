@@ -157,6 +157,7 @@ describe("web editor transcript", () => {
 					videoRef,
 					keepRanges: [{ start: 0, end: 3910 }],
 					onDeleteRanges: vi.fn(),
+					onSeek: vi.fn(),
 				}),
 			);
 		});

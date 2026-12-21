@@ -1,8 +1,8 @@
-import type { VideoEditRange, VideoEditSpec } from "@cap/database/types";
+import type { StoredVideoEditSpec, VideoEditRange } from "@cap/database/types";
 import { formatToWebVTT } from "@/lib/transcribe-utils";
+import { getEditClips, getStoredEditDuration } from "@/lib/video-edit-clips";
 import {
 	clampEditTime,
-	getEditSpecOutputDuration,
 	normalizeKeepRanges,
 	roundEditTime,
 } from "@/lib/video-edits";
@@ -282,20 +282,24 @@ export function parseEditTranscript(value: string): EditTranscript | null {
  */
 export function remapEditTranscriptThroughSpec(
 	transcript: EditTranscript,
-	editSpec: VideoEditSpec,
+	editSpec: StoredVideoEditSpec,
 ): EditTranscript {
-	const spec = normalizeKeepRanges(
-		editSpec.keepRanges,
-		editSpec.sourceDuration,
-	);
-	const durationMs = Math.round(getEditSpecOutputDuration(spec) * 1000);
-	const keepRanges = spec.keepRanges;
-	const outputOffsets: number[] = [];
+	const spec =
+		editSpec.version === 1
+			? normalizeKeepRanges(editSpec.keepRanges, editSpec.sourceDuration)
+			: editSpec;
+	const durationMs = Math.round(getStoredEditDuration(spec) * 1000);
+	// Inserted videos have no words here, but they move the ones after them.
+	const originalClips: { range: VideoEditRange; outputOffset: number }[] = [];
 	let outputOffset = 0;
-	for (const range of keepRanges) {
-		outputOffsets.push(outputOffset);
-		outputOffset += range.end - range.start;
+	for (const clip of getEditClips(spec)) {
+		if (clip.insertId === null)
+			originalClips.push({ range: clip, outputOffset });
+		outputOffset += clip.end - clip.start;
 	}
+	originalClips.sort((a, b) => a.range.start - b.range.start);
+	const keepRanges = originalClips.map((clip) => clip.range);
+	const outputOffsets = originalClips.map((clip) => clip.outputOffset);
 	const words: EditTranscriptWord[] = [];
 	let rangeIndex = 0;
 

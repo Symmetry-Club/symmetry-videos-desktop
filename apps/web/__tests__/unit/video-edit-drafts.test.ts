@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { insertTimelineVideo } from "@/lib/video-edit-clips";
 import {
 	clearTimelineDraft,
 	getTimelineDraftKey,
@@ -49,6 +50,20 @@ describe("video edit draft storage", () => {
 		expect(getTimelineDraftKey("video-1")).toBe(
 			"cap:edit-timeline-draft:video-1",
 		);
+	});
+
+	it("keeps an inserted video that was not saved yet", () => {
+		const state = insertTimelineVideo(createTimelineState(10), 5, {
+			id: "11111111-1111-4111-8111-111111111111",
+			name: "Clip",
+			duration: 4,
+		});
+		const parsed = parseTimelineDraft(serializeTimelineDraft(10, state), 10);
+
+		expect(parsed).toEqual(state);
+		expect(
+			parseTimelineDraft(serializeTimelineDraft(10, state), 11),
+		).toBeNull();
 	});
 
 	it("serializes and parses a split-only draft", () => {

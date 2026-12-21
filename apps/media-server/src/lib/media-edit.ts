@@ -21,6 +21,20 @@ export type EditRange = {
 	end: number;
 };
 
+export type EditClip = EditRange & {
+	// Which inserted file the clip plays, or null for the source video.
+	insert: number | null;
+};
+
+type EditInput = { path: string; metadata: VideoMetadata };
+
+type EditCanvas = {
+	width: number;
+	height: number;
+	fps: number;
+	hasAudio: boolean;
+};
+
 type ProgressCallback = (progress: number, message: string) => void;
 
 type RenderEditedVideoInput = {
@@ -208,6 +222,86 @@ export function buildTranscodeEditArgs(
 		"yuv420p",
 		"-enc_time_base:v",
 		`1/${getOutputFps(fps)}`,
+		...(hasAudio ? ["-map", "[a]", "-c:a", "aac", "-b:a", "160k"] : ["-an"]),
+		"-movflags",
+		"+faststart",
+		outputPath,
+	];
+}
+
+function evenSize(value: number) {
+	return Math.max(2, Math.floor(value / 2) * 2);
+}
+
+// Files recorded at different sizes, frame rates and with or without sound only
+// join if every clip comes out with the same shape, so each one is fitted
+// inside the source video's frame and gets silence when it has no sound.
+export function buildComposeEditArgs(
+	clips: { input: EditInput; range: EditRange }[],
+	outputPath: string,
+	canvas: EditCanvas,
+	nvenc: NvencOptions | null = null,
+) {
+	if (clips.length === 0 || clips.length > MAX_TRANSCODE_RANGES_PER_BATCH) {
+		throw new Error(
+			`Transcode batches must contain 1-${MAX_TRANSCODE_RANGES_PER_BATCH} ranges`,
+		);
+	}
+
+	const { width, height, fps, hasAudio } = canvas;
+	const filters = clips.flatMap(({ input, range }, index) => {
+		const duration = formatTime(getRangeDuration(range));
+		const video = [
+			// start_time keeps a first frame that comes late in its place.
+			`[${index}:v:0]fps=${fps}:start_time=0`,
+			`scale=${width}:${height}:force_original_aspect_ratio=decrease:force_divisible_by=2`,
+			`pad=${width}:${height}:(ow-iw)/2:(oh-ih)/2:color=black`,
+			"setsar=1",
+			"format=yuv420p",
+			"tpad=stop=-1:stop_mode=clone",
+			`trim=duration=${duration}`,
+			`setpts=PTS-STARTPTS[v${index}]`,
+		].join(",");
+		if (!hasAudio) return [video];
+
+		const audio = input.metadata.audioCodec
+			? `[${index}:a:0]aresample=48000:async=1:first_pts=0,aformat=sample_fmts=fltp:channel_layouts=stereo,apad`
+			: "anullsrc=r=48000:cl=stereo,aformat=sample_fmts=fltp:channel_layouts=stereo";
+		return [
+			video,
+			`${audio},atrim=duration=${duration},asetpts=PTS-STARTPTS[a${index}]`,
+		];
+	});
+	const inputs = clips
+		.map((_, index) => `[v${index}]${hasAudio ? `[a${index}]` : ""}`)
+		.join("");
+
+	return [
+		"ffmpeg",
+		"-hide_banner",
+		"-y",
+		...clips.flatMap(({ input, range }) => [
+			"-ss",
+			formatTime(range.start),
+			"-t",
+			formatTime(getRangeDuration(range)),
+			"-i",
+			input.path,
+		]),
+		"-filter_complex",
+		[
+			...filters,
+			`${inputs}concat=n=${clips.length}:v=1:a=${hasAudio ? 1 : 0}[v]${hasAudio ? "[a]" : ""}`,
+		].join(";"),
+		"-map",
+		"[v]",
+		...(nvenc
+			? buildNvencEncodeArgs(nvenc, EDIT_CRF)
+			: ["-c:v", "libx264", "-preset", "fast", "-crf", String(EDIT_CRF)]),
+		"-pix_fmt",
+		"yuv420p",
+		"-enc_time_base:v",
+		`1/${fps}`,
 		...(hasAudio ? ["-map", "[a]", "-c:a", "aac", "-b:a", "160k"] : ["-an"]),
 		"-movflags",
 		"+faststart",
@@ -456,8 +550,8 @@ async function concatSegments(
 	}
 }
 
-function createTranscodeBatches(ranges: EditRange[]) {
-	const batches: EditRange[][] = [];
+function createTranscodeBatches<T>(ranges: T[]) {
+	const batches: T[][] = [];
 	for (
 		let index = 0;
 		index < ranges.length;
@@ -476,17 +570,14 @@ function getRemainingTimeoutMs(startedAt: number, timeoutMs: number) {
 	return remainingMs;
 }
 
-async function renderTranscodedEdit(
-	inputPath: string,
-	keepRanges: EditRange[],
-	hasAudio: boolean,
-	fps: number | undefined,
+async function renderBatches<T>(
+	clips: T[],
+	buildArgs: (batch: T[], outputPath: string) => string[],
 	timeoutMs: number,
-	nvenc: NvencOptions | null,
 	onProgress?: ProgressCallback,
 	abortSignal?: AbortSignal,
 ) {
-	const batches = createTranscodeBatches(keepRanges);
+	const batches = createTranscodeBatches(clips);
 	const batchFiles: TempFileHandle[] = [];
 	const startedAt = performance.now();
 
@@ -496,14 +587,7 @@ async function renderTranscodedEdit(
 			const batchFile = await createTempFile(".mp4");
 			batchFiles.push(batchFile);
 			await runFfmpegCommand(
-				buildTranscodeEditArgs(
-					inputPath,
-					batch,
-					batchFile.path,
-					hasAudio,
-					fps,
-					nvenc,
-				),
+				buildArgs(batch, batchFile.path),
 				getRemainingTimeoutMs(startedAt, timeoutMs),
 				abortSignal,
 			);
@@ -548,18 +632,83 @@ export async function renderEditedVideo({
 	}
 
 	const timeoutMs = getTimeoutMs(normalizedRanges);
-	const render = (nvenc: NvencOptions | null) =>
-		renderTranscodedEdit(
-			inputPath,
-			normalizedRanges,
-			Boolean(metadata.audioCodec),
-			metadata.fps,
-			timeoutMs,
-			nvenc,
-			onProgress,
-			abortSignal,
-		);
+	return renderWithFallback(
+		metadata.videoCodec,
+		(nvenc) =>
+			renderBatches(
+				normalizedRanges,
+				(batch, outputPath) =>
+					buildTranscodeEditArgs(
+						inputPath,
+						batch,
+						outputPath,
+						Boolean(metadata.audioCodec),
+						metadata.fps,
+						nvenc,
+					),
+				timeoutMs,
+				onProgress,
+				abortSignal,
+			),
+		abortSignal,
+	);
+}
 
+export async function renderComposedVideo({
+	source,
+	inserts,
+	clips,
+	onProgress,
+	abortSignal,
+}: {
+	source: EditInput;
+	inserts: EditInput[];
+	clips: EditClip[];
+	onProgress?: ProgressCallback;
+	abortSignal?: AbortSignal;
+}) {
+	const playable = clips.flatMap((clip) => {
+		const input = clip.insert === null ? source : inserts[clip.insert];
+		if (!input) throw new Error("Edit plays a file that was not sent");
+		const range = {
+			start: roundTime(clip.start),
+			end: roundTime(Math.min(clip.end, input.metadata.duration)),
+		};
+		return getRangeDuration(range) >= MIN_RANGE_DURATION
+			? [{ input, range }]
+			: [];
+	});
+	if (playable.length === 0) {
+		throw new Error("Edit must keep at least one range");
+	}
+
+	const canvas: EditCanvas = {
+		width: evenSize(source.metadata.width),
+		height: evenSize(source.metadata.height),
+		fps: getOutputFps(source.metadata.fps),
+		hasAudio: playable.some(({ input }) => Boolean(input.metadata.audioCodec)),
+	};
+	const timeoutMs = getTimeoutMs(playable.map(({ range }) => range));
+	return renderWithFallback(
+		source.metadata.videoCodec,
+		(nvenc) =>
+			renderBatches(
+				playable,
+				(batch, outputPath) =>
+					buildComposeEditArgs(batch, outputPath, canvas, nvenc),
+				timeoutMs,
+				onProgress,
+				abortSignal,
+			),
+		abortSignal,
+	);
+}
+
+async function renderWithFallback(
+	sourceCodec: string,
+	render: (nvenc: NvencOptions | null) => Promise<TempFileHandle>,
+	abortSignal?: AbortSignal,
+) {
 	const nvenc = nvencOptionsFromEnv();
 	if (nvenc) {
 		try {
@@ -572,7 +721,7 @@ export async function renderEditedVideo({
 			recordNvencAttempt("edit", reason);
 			logNvencFallback({
 				job: "edit",
-				sourceCodec: metadata.videoCodec,
+				sourceCodec,
 				gpuDecode: false,
 				reason,
 			});

@@ -221,6 +221,12 @@ import {
 } from "@/lib/tor-exit-gate";
 import { transcribeVideo } from "@/lib/transcribe";
 import { currentVideoDownloadAccess } from "@/lib/video-download-access";
+import {
+	editVideoForAgent,
+	getVideoEditState,
+	restoreVideoForAgent,
+} from "@/lib/video-edit-agent";
+import { VideoEditError } from "@/lib/video-edit-error";
 import { startVideoProcessingWorkflow } from "@/lib/video-processing";
 import { isVideoStorageKey } from "@/lib/video-storage-key";
 import { isAiGenerationEnabled } from "@/utils/flags";
@@ -2812,6 +2818,42 @@ const normalizeTranscriptCues = (
 		? { cues: normalized, vtt }
 		: null;
 };
+
+const runAgentCapEdit = Effect.fn("Agent.runCapEdit")(function* (
+	requestId: string,
+	run: () => ReturnType<typeof getVideoEditState>,
+) {
+	const state = yield* Effect.tryPromise({
+		try: run,
+		catch: (error) => {
+			if (!(error instanceof VideoEditError)) {
+				console.error("[agent] Video edit failed", error);
+				return temporarilyUnavailable(
+					requestId,
+					"The edit could not be completed",
+				);
+			}
+			switch (error.code) {
+				case "not_found":
+					return notFound(requestId);
+				case "busy":
+					return new Agent.AgentConflictError({
+						...commonError(requestId, error.message),
+						code: "CONFLICT",
+					});
+				case "rate_limited":
+					return rateLimited(requestId);
+				case "invalid":
+				case "not_editable":
+				case "unavailable":
+					return badRequest(requestId, error.message);
+				default:
+					return forbidden(requestId, error.message);
+			}
+		},
+	});
+	return { ...state, requestId };
+});
 
 const AgentHandlersLive = HttpApiBuilder.group(
 	Agent.AgentApiContract,
@@ -8050,6 +8092,49 @@ const AgentManagementHandlersLive = HttpApiBuilder.group(
 							ai: status.ai,
 							requestId: state.requestId,
 						};
+					}),
+					requestId,
+				);
+			})
+			.handle("getCapEdit", ({ path }) => {
+				const requestId = makeRequestId();
+				return withMappedErrors(
+					Effect.gen(function* () {
+						const principal = yield* Agent.AgentPrincipal;
+						yield* requireScope(principal, "caps:read", requestId);
+						return yield* runAgentCapEdit(requestId, () =>
+							getVideoEditState(principal.id, path.id),
+						);
+					}),
+					requestId,
+				);
+			})
+			.handle("editCap", ({ path, payload }) => {
+				const requestId = makeRequestId();
+				return withMappedErrors(
+					Effect.gen(function* () {
+						yield* requireAgentWrites(requestId);
+						yield* requireUserConfirmedRequest(requestId);
+						const principal = yield* Agent.AgentPrincipal;
+						yield* requireScope(principal, "caps:write", requestId);
+						return yield* runAgentCapEdit(requestId, () =>
+							editVideoForAgent(principal.id, path.id, payload),
+						);
+					}),
+					requestId,
+				);
+			})
+			.handle("restoreCapEdit", ({ path }) => {
+				const requestId = makeRequestId();
+				return withMappedErrors(
+					Effect.gen(function* () {
+						yield* requireAgentWrites(requestId);
+						yield* requireUserConfirmedRequest(requestId);
+						const principal = yield* Agent.AgentPrincipal;
+						yield* requireScope(principal, "caps:write", requestId);
+						return yield* runAgentCapEdit(requestId, () =>
+							restoreVideoForAgent(principal.id, path.id),
+						);
 					}),
 					requestId,
 				);

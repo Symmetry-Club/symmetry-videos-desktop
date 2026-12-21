@@ -9,7 +9,7 @@ import {
 	videos,
 	videoUploads,
 } from "@cap/database/schema";
-import type { VideoEditSpec, VideoMetadata } from "@cap/database/types";
+import type { StoredVideoEditSpec, VideoMetadata } from "@cap/database/types";
 import { serverEnv } from "@cap/env";
 import { Storage } from "@cap/web-backend/src/Storage/index";
 import {
@@ -312,7 +312,7 @@ async function loadVideoForEditTranscriptBackfill(videoId: string) {
 
 async function loadVideoEditForBackfill(
 	videoId: string,
-): Promise<{ sourceKey: string; editSpec: VideoEditSpec } | null> {
+): Promise<{ sourceKey: string; editSpec: StoredVideoEditSpec } | null> {
 	"use step";
 
 	const [edit] = await db()

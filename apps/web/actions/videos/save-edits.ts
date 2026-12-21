@@ -1,7 +1,7 @@
 "use server";
 
 import { getCurrentUser } from "@cap/database/auth/session";
-import type { VideoEditSpec } from "@cap/database/types";
+import type { StoredVideoEditSpec } from "@cap/database/types";
 import type { Video } from "@cap/web-domain";
 import {
 	restoreVideoToOriginalAsUser,
@@ -10,7 +10,7 @@ import {
 
 export async function saveVideoEdits(
 	videoId: Video.VideoId,
-	editSpec: VideoEditSpec,
+	editSpec: StoredVideoEditSpec,
 ) {
 	const user = await getCurrentUser();
 	if (!user) throw new Error("Unauthorized");

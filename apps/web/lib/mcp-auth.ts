@@ -5,6 +5,7 @@ import { db } from "@cap/database";
 import { isBlockedAccountEmail } from "@cap/database/auth/domain-utils";
 import { nanoId } from "@cap/database/helpers";
 import {
+	agentApiKeys,
 	mcpOAuthClients,
 	mcpOAuthCodes,
 	mcpOAuthRegistrationQuotas,
@@ -12,6 +13,8 @@ import {
 	users,
 } from "@cap/database/schema";
 import { serverEnv } from "@cap/env";
+import { shouldRefreshAgentLastUsedAt } from "@cap/web-backend/src/AgentAuth";
+import type { Agent, User } from "@cap/web-domain";
 import { and, eq, gt, isNull, sql } from "drizzle-orm";
 import {
 	hashAgentSecret,
@@ -353,7 +356,52 @@ export const refreshMcpTokens = async (params: URLSearchParams) => {
 	});
 };
 
-export const authenticateMcpBearer = async (authorization: string | null) => {
+// A personal key made in the account settings, for agents that cannot open a
+// browser to sign in. It carries its own scopes; an OAuth sign-in only reads.
+const authenticatePersonalKey = async (key: string) => {
+	const [row] = await db()
+		.select({
+			id: agentApiKeys.id,
+			userId: agentApiKeys.userId,
+			scopes: agentApiKeys.scopes,
+			expiresAt: agentApiKeys.expiresAt,
+			revokedAt: agentApiKeys.revokedAt,
+			lastUsedAt: agentApiKeys.lastUsedAt,
+			email: users.email,
+		})
+		.from(agentApiKeys)
+		.innerJoin(users, eq(agentApiKeys.userId, users.id))
+		.where(eq(agentApiKeys.tokenHash, hashAgentSecret(key)))
+		.limit(1);
+	const now = new Date();
+	if (
+		!row ||
+		row.revokedAt ||
+		row.expiresAt.getTime() <= now.getTime() ||
+		!row.scopes.includes("caps:read") ||
+		isBlockedAccountEmail(row.email)
+	)
+		return null;
+	if (shouldRefreshAgentLastUsedAt(row.lastUsedAt, now)) {
+		await db()
+			.update(agentApiKeys)
+			.set({ lastUsedAt: now })
+			.where(eq(agentApiKeys.id, row.id));
+	}
+	return { userId: row.userId, clientId: "cap-cli", scopes: row.scopes };
+};
+
+export const authenticateMcpBearer = async (
+	authorization: string | null,
+): Promise<{
+	userId: User.UserId;
+	clientId: string;
+	scopes: Agent.AgentScope[];
+} | null> => {
+	const personalKey = authorization?.match(
+		/^Bearer (cap_cli_[A-Za-z0-9_-]{43})$/i,
+	);
+	if (personalKey?.[1]) return authenticatePersonalKey(personalKey[1]);
 	const match = authorization?.match(/^Bearer (cap_mcp_[A-Za-z0-9_-]{43})$/i);
 	if (!match?.[1]) return null;
 	const [row] = await db()
@@ -377,7 +425,11 @@ export const authenticateMcpBearer = async (authorization: string | null) => {
 		isBlockedAccountEmail(row.email)
 	)
 		return null;
-	return { userId: row.userId, clientId: row.clientId };
+	return {
+		userId: row.userId,
+		clientId: row.clientId,
+		scopes: ["caps:read"],
+	};
 };
 
 export const revokeMcpToken = async (tokenValue: string, clientId: string) => {

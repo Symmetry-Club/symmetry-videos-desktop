@@ -1,12 +1,14 @@
 import { afterAll, describe, expect, test } from "bun:test";
 import { execFileSync } from "node:child_process";
 import { existsSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
 	buildStreamCopySegmentArgs,
 	buildTranscodeEditArgs,
 	buildTranscodeSegmentArgs,
 	normalizeEditRanges,
+	renderComposedVideo,
 	renderEditedVideo,
 } from "../../lib/media-edit";
 import { probeVideo } from "../../lib/media-probe";
@@ -230,4 +232,170 @@ describe("renderEditedVideo integration tests", () => {
 
 		await editedFile.cleanup();
 	}, 60000);
+});
+
+function makeVideo(
+	name: string,
+	{
+		size,
+		fps,
+		color,
+		tone,
+	}: Record<"size" | "color", string> & {
+		fps: number;
+		tone: number | null;
+	},
+) {
+	const path = join(tmpdir(), `media-edit-${process.pid}-${name}.mp4`);
+	tempFiles.push(path);
+	execFileSync("ffmpeg", [
+		"-v",
+		"error",
+		"-y",
+		"-f",
+		"lavfi",
+		"-i",
+		`color=c=${color}:s=${size}:r=${fps}:d=3`,
+		...(tone === null
+			? []
+			: ["-f", "lavfi", "-i", `sine=f=${tone}:r=44100:d=3`, "-c:a", "aac"]),
+		"-c:v",
+		"libx264",
+		"-pix_fmt",
+		"yuv420p",
+		path,
+	]);
+	return path;
+}
+
+function readCenterPixel(path: string, time: number) {
+	const [red = 0, green = 0, blue = 0] = execFileSync("ffmpeg", [
+		"-v",
+		"error",
+		"-ss",
+		`${time}`,
+		"-i",
+		path,
+		"-frames:v",
+		"1",
+		"-vf",
+		"crop=2:2,scale=1:1",
+		"-f",
+		"rawvideo",
+		"-pix_fmt",
+		"rgb24",
+		"-",
+	]);
+	return { red, green, blue };
+}
+
+function readLoudness(path: string, start: number, duration: number) {
+	const samples = execFileSync("ffmpeg", [
+		"-v",
+		"error",
+		"-ss",
+		`${start}`,
+		"-t",
+		`${duration}`,
+		"-i",
+		path,
+		"-ac",
+		"1",
+		"-f",
+		"s16le",
+		"-",
+	]);
+	let peak = 0;
+	for (let offset = 0; offset + 1 < samples.length; offset += 2) {
+		peak = Math.max(peak, Math.abs(samples.readInt16LE(offset)));
+	}
+	return peak;
+}
+
+describe("renderComposedVideo integration tests", () => {
+	test("joins files of other sizes, frame rates and without sound", async () => {
+		const source = makeVideo("source", {
+			size: "640x360",
+			fps: 30,
+			color: "red",
+			tone: 440,
+		});
+		const phone = makeVideo("phone", {
+			size: "360x640",
+			fps: 25,
+			color: "lime",
+			tone: 880,
+		});
+		const silent = makeVideo("silent", {
+			size: "800x600",
+			fps: 60,
+			color: "blue",
+			tone: null,
+		});
+		const load = async (path: string) => ({
+			path,
+			metadata: await probeVideo(`file://${path}`),
+		});
+
+		const output = await renderComposedVideo({
+			source: await load(source),
+			inserts: [await load(phone), await load(silent)],
+			clips: [
+				{ insert: null, start: 0, end: 1 },
+				{ insert: 0, start: 0.5, end: 1.5 },
+				{ insert: null, start: 1, end: 2 },
+				{ insert: 1, start: 0, end: 1 },
+				{ insert: 1, start: 2, end: 3 },
+				{ insert: null, start: 2, end: 3 },
+			],
+		});
+		tempFiles.push(output.path);
+
+		const metadata = await probeVideo(`file://${output.path}`);
+		expect(metadata.width).toBe(640);
+		expect(metadata.height).toBe(360);
+		expect(Math.abs(metadata.duration - 6)).toBeLessThan(0.15);
+		expect(metadata.audioCodec).toBe("aac");
+
+		expect(readCenterPixel(output.path, 0.5).red).toBeGreaterThan(200);
+		expect(readCenterPixel(output.path, 1.5).green).toBeGreaterThan(200);
+		expect(readCenterPixel(output.path, 2.5).red).toBeGreaterThan(200);
+		expect(readCenterPixel(output.path, 3.5).blue).toBeGreaterThan(200);
+		expect(readCenterPixel(output.path, 5.5).red).toBeGreaterThan(200);
+
+		expect(readLoudness(output.path, 1.2, 0.5)).toBeGreaterThan(1000);
+		expect(readLoudness(output.path, 3.3, 1.4)).toBeLessThan(100);
+		expect(readLoudness(output.path, 5.3, 0.5)).toBeGreaterThan(1000);
+
+		await output.cleanup();
+	}, 60000);
+
+	test("gives a silent source sound when an inserted file has it", async () => {
+		const source = await probeVideo(`file://${TEST_VIDEO_NO_AUDIO}`);
+		const insert = await probeVideo(`file://${TEST_VIDEO_WITH_AUDIO}`);
+		const output = await renderComposedVideo({
+			source: { path: TEST_VIDEO_NO_AUDIO, metadata: source },
+			inserts: [{ path: TEST_VIDEO_WITH_AUDIO, metadata: insert }],
+			clips: [
+				{ insert: null, start: 0, end: 0.5 },
+				{ insert: 0, start: 0, end: 0.5 },
+			],
+		});
+		tempFiles.push(output.path);
+		const metadata = await probeVideo(`file://${output.path}`);
+		expect(metadata.audioCodec).toBe("aac");
+		expect(Math.abs(metadata.duration - 1)).toBeLessThan(0.15);
+		await output.cleanup();
+	}, 60000);
+
+	test("refuses a clip whose file was not sent", async () => {
+		const metadata = await probeVideo(`file://${TEST_VIDEO_NO_AUDIO}`);
+		await expect(
+			renderComposedVideo({
+				source: { path: TEST_VIDEO_NO_AUDIO, metadata },
+				inserts: [],
+				clips: [{ insert: 0, start: 0, end: 0.5 }],
+			}),
+		).rejects.toThrow("Edit plays a file that was not sent");
+	});
 });

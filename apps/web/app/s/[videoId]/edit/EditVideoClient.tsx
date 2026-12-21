@@ -13,6 +13,7 @@ import type { Video } from "@cap/web-domain";
 import {
 	ChevronLeft,
 	ChevronRight,
+	Film,
 	Minus,
 	Pause,
 	Play,
@@ -41,6 +42,15 @@ import {
 import { getClientErrorMessage } from "@/lib/client-error-message";
 import { formatClock, formatClockWithHundredths } from "@/lib/player-time";
 import {
+	areStoredEditSpecsEquivalent,
+	getTimelinePieces,
+	getTimelineStoredEditSpec,
+	insertTimelineVideo,
+	mapTimelineRangeToPieces,
+	mapTimelineTimeToPiece,
+	mapVideoRangeToTimeline,
+} from "@/lib/video-edit-clips";
+import {
 	clearTimelineDraft,
 	getTimelineDraftKey,
 	getTimelineDraftStorage,
@@ -48,7 +58,6 @@ import {
 	writeTimelineDraft,
 } from "@/lib/video-edit-drafts";
 import {
-	areEditSpecsEquivalent,
 	areTimelineStatesEquivalent,
 	createTimelineHistory,
 	createTimelineState,
@@ -82,6 +91,8 @@ import { CapVideoPlayer } from "../_components/CapVideoPlayer";
 import { isMediaTimeHeld } from "../_components/media-source-refresh";
 import { VideoDownloadMenu } from "../_components/VideoDownloadMenu";
 import { captureVideoFrameDataUrl } from "../_components/video-frame-thumbnail";
+import { EditMedia } from "./edit-media";
+import { InsertVideoDialog } from "./InsertVideoDialog";
 import { TranscriptSidebar } from "./TranscriptSidebar";
 
 type EditableVideo = {
@@ -96,6 +107,8 @@ type EditableVideo = {
 
 type DragHandle = "start" | "end";
 
+type EditorMedia = HTMLVideoElement | EditMedia;
+
 const MAX_TIMELINE_THUMBNAILS = 48;
 const MAX_VISIBLE_THUMBNAIL_GENERATION = 16;
 const PREVIEW_CUT_MUTE_LEAD_SECONDS = 0.03;
@@ -108,12 +121,18 @@ const THUMBNAIL_FRAME_BATCH_SIZE = 4;
 type TimelineThumbnailFrame = {
 	src: string;
 	time: number;
+	videoSrc: string;
 };
 
 type TimelineThumbnailRequest = {
 	key: string;
 	time: number;
+	videoSrc: string;
 };
+
+function isEditorTimeHeld(media: EditorMedia) {
+	return media instanceof EditMedia ? media.isTimeHeld : isMediaTimeHeld(media);
+}
 
 function getTimePercent(time: number, duration: number) {
 	if (duration <= 0) return 0;
@@ -158,18 +177,21 @@ function getTimelineThumbnailTime(
 	return Math.min(Math.max(slotProgress * duration, 0), duration);
 }
 
-function getTimelineThumbnailKey(time: number) {
-	return `${Math.round(time * 10) / 10}`;
+function getTimelineThumbnailKey(time: number, insertId: string | null) {
+	const key = `${Math.round(time * 10) / 10}`;
+	return insertId === null ? key : `${insertId}:${key}`;
 }
 
 function getNearestTimelineFrame(
 	frames: TimelineThumbnailFrame[],
 	time: number,
+	videoSrc: string,
 ) {
 	let nearest: TimelineThumbnailFrame | null = null;
 	let nearestDistance = Number.POSITIVE_INFINITY;
 
 	for (const frame of frames) {
+		if (frame.videoSrc !== videoSrc) continue;
 		const distance = Math.abs(frame.time - time);
 		if (distance < nearestDistance) {
 			nearest = frame;
@@ -242,7 +264,7 @@ function releaseThumbnailVideo(video: HTMLVideoElement | null) {
 
 function getClampedVideoTime(
 	time: number,
-	video: HTMLVideoElement | null,
+	video: EditorMedia | null,
 	fallbackDuration: number,
 ) {
 	const upper =
@@ -262,6 +284,10 @@ function getTimelineSourceTimeFromClientX(
 	const x = Math.min(Math.max(clientX - rect.left, 0), rect.width);
 	const displayTime = (x / rect.width) * displayDuration;
 	return mapTimelineDisplayTimeToSourceTime(state, displayTime);
+}
+
+function getInsertSrc(videoId: Video.VideoId, insertId: string) {
+	return `/api/video/edit-insert?videoId=${encodeURIComponent(videoId)}&insertId=${encodeURIComponent(insertId)}`;
 }
 
 function HeaderIconButton({
@@ -498,95 +524,101 @@ function useLazyTimelineThumbnails({
 			return;
 		}
 
-		const pendingByKey = new Map<string, { time: number }>();
+		const pendingByKey = new Map<string, TimelineThumbnailRequest>();
 		for (let index = visibleRange.start; index <= visibleRange.end; index++) {
 			const thumbnailTime = thumbnailTimes[index];
 			if (!thumbnailTime) continue;
-			const { key, time } = thumbnailTime;
-			if (!processedRef.current.has(key)) {
-				pendingByKey.set(key, { time });
+			if (!processedRef.current.has(thumbnailTime.key)) {
+				pendingByKey.set(thumbnailTime.key, thumbnailTime);
 			}
 		}
-		const pending = Array.from(pendingByKey, ([key, value]) => ({
-			key,
-			time: value.time,
-		}));
-		if (pending.length === 0) return;
+		if (pendingByKey.size === 0) return;
+		const pendingBySource = Map.groupBy(
+			pendingByKey.values(),
+			(request) => request.videoSrc,
+		);
 
 		let cancelled = false;
 		let video: HTMLVideoElement | null = null;
 
 		const cancelIdle = scheduleIdle(() => {
 			void (async () => {
-				video = document.createElement("video");
-				video.crossOrigin = "anonymous";
-				video.muted = true;
-				video.playsInline = true;
-				video.preload = "metadata";
-				video.src = videoSrc;
-				video.load();
+				for (const [source, pending] of pendingBySource) {
+					video = document.createElement("video");
+					video.crossOrigin = "anonymous";
+					video.muted = true;
+					video.playsInline = true;
+					video.preload = "metadata";
+					video.src = source;
+					video.load();
 
-				const hasMetadata = await waitForVideoMetadata(video);
-				if (cancelled || !hasMetadata) {
-					releaseThumbnailVideo(video);
-					video = null;
-					return;
-				}
-
-				const safeSourceDuration = Number.isFinite(video.duration)
-					? Math.min(video.duration, sourceDuration)
-					: sourceDuration;
-				let frameBatch: Record<string, TimelineThumbnailFrame> = {};
-				let frameBatchSize = 0;
-				const flushFrameBatch = () => {
-					if (frameBatchSize === 0) return;
-					const nextBatch = frameBatch;
-					frameBatch = {};
-					frameBatchSize = 0;
-					setFrames((current) => {
-						let changed = false;
-						const nextFrames = { ...current };
-						for (const [key, frame] of Object.entries(nextBatch)) {
-							if (nextFrames[key]?.src === frame.src) continue;
-							nextFrames[key] = frame;
-							changed = true;
-						}
-						return changed ? nextFrames : current;
-					});
-				};
-
-				for (const item of pending) {
-					if (cancelled) break;
-					const time = Math.min(item.time, safeSourceDuration);
-					const seeked = await seekVideoForThumbnail(video, time);
-					if (cancelled) break;
-
-					processedRef.current.add(item.key);
-					if (seeked) {
-						const frame = captureVideoFrameDataUrl({
-							video,
-							width: TIMELINE_THUMBNAIL_WIDTH,
-							height: TIMELINE_THUMBNAIL_HEIGHT,
-							quality: 0.55,
-						});
-						if (frame) {
-							frameBatch[item.key] = { src: frame, time };
-							frameBatchSize += 1;
-							if (frameBatchSize >= THUMBNAIL_FRAME_BATCH_SIZE) {
-								flushFrameBatch();
-							}
-						}
+					const hasMetadata = await waitForVideoMetadata(video);
+					if (cancelled || !hasMetadata) {
+						releaseThumbnailVideo(video);
+						video = null;
+						if (cancelled) return;
+						continue;
 					}
 
-					await waitForNextFrame();
-				}
+					const lastTime = Number.isFinite(video.duration)
+						? video.duration
+						: Number.POSITIVE_INFINITY;
+					let frameBatch: Record<string, TimelineThumbnailFrame> = {};
+					let frameBatchSize = 0;
+					const flushFrameBatch = () => {
+						if (frameBatchSize === 0) return;
+						const nextBatch = frameBatch;
+						frameBatch = {};
+						frameBatchSize = 0;
+						setFrames((current) => {
+							let changed = false;
+							const nextFrames = { ...current };
+							for (const [key, frame] of Object.entries(nextBatch)) {
+								if (nextFrames[key]?.src === frame.src) continue;
+								nextFrames[key] = frame;
+								changed = true;
+							}
+							return changed ? nextFrames : current;
+						});
+					};
 
-				if (!cancelled) {
-					flushFrameBatch();
-				}
+					for (const item of pending) {
+						if (cancelled) break;
+						const time = Math.min(item.time, lastTime);
+						const seeked = await seekVideoForThumbnail(video, time);
+						if (cancelled) break;
 
-				releaseThumbnailVideo(video);
-				video = null;
+						processedRef.current.add(item.key);
+						if (seeked) {
+							const frame = captureVideoFrameDataUrl({
+								video,
+								width: TIMELINE_THUMBNAIL_WIDTH,
+								height: TIMELINE_THUMBNAIL_HEIGHT,
+								quality: 0.55,
+							});
+							if (frame) {
+								frameBatch[item.key] = {
+									src: frame,
+									time,
+									videoSrc: source,
+								};
+								frameBatchSize += 1;
+								if (frameBatchSize >= THUMBNAIL_FRAME_BATCH_SIZE) {
+									flushFrameBatch();
+								}
+							}
+						}
+
+						await waitForNextFrame();
+					}
+
+					if (!cancelled) {
+						flushFrameBatch();
+					}
+
+					releaseThumbnailVideo(video);
+					video = null;
+				}
 			})();
 		});
 
@@ -617,6 +649,8 @@ export function EditVideoClient({
 }) {
 	const router = useRouter();
 	const videoRef = useRef<HTMLVideoElement | null>(null);
+	const editMediaRef = useRef<EditMedia | null>(null);
+	const insertElementsRef = useRef(new Map<string, HTMLVideoElement>());
 	const timelineRef = useRef<HTMLDivElement | null>(null);
 	const scrollContainerRef = useRef<HTMLDivElement | null>(null);
 	const playheadOverlayRef = useRef<HTMLDivElement | null>(null);
@@ -653,17 +687,23 @@ export function EditVideoClient({
 	const [zoom, setZoom] = useState(1);
 	const [isSaving, setIsSaving] = useState(false);
 	const [isRestoring, setIsRestoring] = useState(false);
+	const [isInsertOpen, setIsInsertOpen] = useState(false);
+	const [activeInsertId, setActiveInsertId] = useState<string | null>(null);
 	const [showRestoreConfirm, setShowRestoreConfirm] = useState(false);
 	const committedState = history.entries[history.index] ?? initialState;
 	const state = draftState ?? committedState;
 	const editSpec = useMemo(() => getTimelineEditSpec(state), [state]);
+	const savedEditSpec = useMemo(
+		() => getTimelineStoredEditSpec(state, video.duration),
+		[state, video.duration],
+	);
 	const initialEditSpec = useMemo(
 		() => getTimelineEditSpec(initialState),
 		[initialState],
 	);
 	const hasTimelineChanges = useMemo(
-		() => !areEditSpecsEquivalent(initialEditSpec, editSpec),
-		[editSpec, initialEditSpec],
+		() => !areStoredEditSpecsEquivalent(initialEditSpec, savedEditSpec),
+		[savedEditSpec, initialEditSpec],
 	);
 	const hasDraftChanges = useMemo(
 		() => !areTimelineStatesEquivalent(initialState, committedState),
@@ -688,6 +728,26 @@ export function EditVideoClient({
 		[state],
 	);
 	const playbackSrc = `/api/playlist?userId=${video.ownerId}&videoId=${video.id}&videoType=mp4`;
+	const { pieces } = state;
+	const insertSources = useMemo(
+		() =>
+			Array.from(
+				new Set((pieces ?? []).flatMap((piece) => piece.insert?.id ?? [])),
+				(id) => ({ id, src: getInsertSrc(video.id, id) }),
+			),
+		[pieces, video.id],
+	);
+	const videoKeepRanges = useMemo(
+		() =>
+			state.pieces
+				? keepRanges.flatMap((range) =>
+						mapTimelineRangeToPieces(state, range).filter(
+							(piece) => piece.insert === null,
+						),
+					)
+				: keepRanges,
+		[keepRanges, state],
+	);
 	const timelineThumbnailUrl = useTimelineCoverThumbnail(video.id);
 	const visibleThumbnailRange = useVisibleTimelineThumbnailRange({
 		scrollContainerRef,
@@ -702,13 +762,17 @@ export function EditVideoClient({
 					thumbnailCount,
 					timelineDisplayDuration,
 				);
-				const time = mapTimelineDisplayTimeToSourceTime(state, displayTime);
+				const { insert, time } = mapTimelineTimeToPiece(
+					state,
+					mapTimelineDisplayTimeToSourceTime(state, displayTime),
+				);
 				return {
-					key: getTimelineThumbnailKey(time),
+					key: getTimelineThumbnailKey(time, insert?.id ?? null),
 					time,
+					videoSrc: insert ? getInsertSrc(video.id, insert.id) : playbackSrc,
 				};
 			}),
-		[thumbnailCount, state, timelineDisplayDuration],
+		[playbackSrc, thumbnailCount, state, timelineDisplayDuration, video.id],
 	);
 	const timelineFrames = useLazyTimelineThumbnails({
 		videoSrc: playbackSrc,
@@ -723,16 +787,24 @@ export function EditVideoClient({
 	);
 	const thumbnailSlots = useMemo(
 		() =>
-			thumbnailTimes.map(({ key, time }, index) => {
-				const exactFrame = timelineFrames[key];
+			thumbnailTimes.map(({ key, time, videoSrc }, index) => {
 				const frame =
-					exactFrame ?? getNearestTimelineFrame(timelineFrameList, time);
+					timelineFrames[key] ??
+					getNearestTimelineFrame(timelineFrameList, time, videoSrc);
 				return {
 					key: `thumb-${index}`,
-					src: frame?.src ?? timelineThumbnailUrl,
+					src:
+						frame?.src ??
+						(videoSrc === playbackSrc ? timelineThumbnailUrl : null),
 				};
 			}),
-		[thumbnailTimes, timelineFrameList, timelineFrames, timelineThumbnailUrl],
+		[
+			playbackSrc,
+			thumbnailTimes,
+			timelineFrameList,
+			timelineFrames,
+			timelineThumbnailUrl,
+		],
 	);
 	const canUndo = history.index > 0;
 	const canRedo = history.index < history.entries.length - 1;
@@ -795,6 +867,44 @@ export function EditVideoClient({
 		zoomRef.current = zoom;
 	}, [zoom]);
 
+	const getMedia = useCallback((): EditorMedia | null => {
+		const base = videoRef.current;
+		if (!base) return null;
+		const current = stateRef.current;
+		let media = editMediaRef.current;
+		if (media && (!current.pieces || media.base !== base)) {
+			media.dispose();
+			media = null;
+		}
+		if (current.pieces) {
+			if (!media) {
+				media = new EditMedia(base);
+				for (const [id, element] of insertElementsRef.current)
+					media.setInsertElement(id, element);
+			}
+			media.setPieces(current.pieces);
+		}
+		editMediaRef.current = media;
+		return media ?? base;
+	}, []);
+
+	useEffect(
+		() => () => {
+			editMediaRef.current?.dispose();
+			editMediaRef.current = null;
+		},
+		[],
+	);
+
+	const registerInsertElement = useCallback(
+		(id: string, element: HTMLVideoElement | null) => {
+			if (element) insertElementsRef.current.set(id, element);
+			else insertElementsRef.current.delete(id);
+			editMediaRef.current?.setInsertElement(id, element);
+		},
+		[],
+	);
+
 	useEffect(() => {
 		const draftStorage = getTimelineDraftStorage();
 		const restoredState = draftStorage
@@ -852,35 +962,38 @@ export function EditVideoClient({
 		});
 	}, []);
 
-	const setVideoTimeOnFrame = useCallback((time: number, immediate = false) => {
-		const applySeek = () => {
-			const videoElement = videoRef.current;
-			const nextTime = pendingVideoSeekRef.current;
-			pendingVideoSeekRef.current = null;
-			if (!videoElement || nextTime === null) return;
-			if (Math.abs(videoElement.currentTime - nextTime) > 0.01) {
-				videoElement.currentTime = nextTime;
+	const setVideoTimeOnFrame = useCallback(
+		(time: number, immediate = false) => {
+			const applySeek = () => {
+				const videoElement = getMedia();
+				const nextTime = pendingVideoSeekRef.current;
+				pendingVideoSeekRef.current = null;
+				if (!videoElement || nextTime === null) return;
+				if (Math.abs(videoElement.currentTime - nextTime) > 0.01) {
+					videoElement.currentTime = nextTime;
+				}
+			};
+
+			pendingVideoSeekRef.current = time;
+
+			if (immediate) {
+				if (videoSeekFrameRef.current !== 0) {
+					cancelAnimationFrame(videoSeekFrameRef.current);
+					videoSeekFrameRef.current = 0;
+				}
+				applySeek();
+				return;
 			}
-		};
 
-		pendingVideoSeekRef.current = time;
+			if (videoSeekFrameRef.current !== 0) return;
 
-		if (immediate) {
-			if (videoSeekFrameRef.current !== 0) {
-				cancelAnimationFrame(videoSeekFrameRef.current);
+			videoSeekFrameRef.current = requestAnimationFrame(() => {
 				videoSeekFrameRef.current = 0;
-			}
-			applySeek();
-			return;
-		}
-
-		if (videoSeekFrameRef.current !== 0) return;
-
-		videoSeekFrameRef.current = requestAnimationFrame(() => {
-			videoSeekFrameRef.current = 0;
-			applySeek();
-		});
-	}, []);
+				applySeek();
+			});
+		},
+		[getMedia],
+	);
 
 	useEffect(
 		() => () => {
@@ -914,6 +1027,45 @@ export function EditVideoClient({
 		);
 	}, []);
 
+	const lastPiecesRef = useRef(pieces);
+	useEffect(() => {
+		if (lastPiecesRef.current === pieces) return;
+		lastPiecesRef.current = pieces;
+		const media = getMedia();
+		if (media) media.currentTime = playheadRef.current;
+	}, [getMedia, pieces]);
+
+	const handleInsert = useCallback(
+		(insert: { id: string; name: string; duration: number }) => {
+			setIsInsertOpen(false);
+			const nextState = insertTimelineVideo(
+				stateRef.current,
+				playheadRef.current,
+				insert,
+			);
+			let start = 0;
+			for (const piece of getTimelinePieces(nextState)) {
+				if (piece.insert?.id === insert.id) break;
+				start += piece.end - piece.start;
+			}
+			commitState(nextState);
+			playheadRef.current = start;
+			setPlayheadOnFrame(start, true);
+		},
+		[commitState, setPlayheadOnFrame],
+	);
+
+	const seekToVideoTime = useCallback(
+		(time: number) => {
+			const [range] = mapVideoRangeToTimeline(stateRef.current, {
+				start: time,
+				end: time,
+			});
+			if (range) setVideoTimeOnFrame(range.start, true);
+		},
+		[setVideoTimeOnFrame],
+	);
+
 	const handleUndo = useCallback(() => {
 		setDraftState(null);
 		setHistory(undoTimelineHistory);
@@ -926,7 +1078,12 @@ export function EditVideoClient({
 
 	const handleTranscriptDelete = useCallback(
 		(ranges: { start: number; end: number }[]) => {
-			const nextState = deleteTimelineRanges(stateRef.current, ranges);
+			const nextState = deleteTimelineRanges(
+				stateRef.current,
+				ranges.flatMap((range) =>
+					mapVideoRangeToTimeline(stateRef.current, range),
+				),
+			);
 			const nextEditSpec = getTimelineEditSpec(nextState);
 			const nextPlayableTime =
 				findNextPlayableTime(playheadRef.current, nextEditSpec) ??
@@ -999,7 +1156,7 @@ export function EditVideoClient({
 		}
 		setIsSaving(true);
 		try {
-			await saveVideoEdits(video.id, editSpec);
+			await saveVideoEdits(video.id, savedEditSpec);
 			if (draftStorage) clearTimelineDraft(draftStorage, draftStorageKey);
 			router.push(`/s/${video.id}`);
 			router.refresh();
@@ -1009,7 +1166,7 @@ export function EditVideoClient({
 		}
 	}, [
 		draftStorageKey,
-		editSpec,
+		savedEditSpec,
 		hasTimelineChanges,
 		isSaving,
 		router,
@@ -1066,26 +1223,27 @@ export function EditVideoClient({
 		(time: number, immediate = false) => {
 			const { trimStart, trimEnd } = stateRef.current;
 			const trimmedTime = Math.min(Math.max(time, trimStart), trimEnd);
-			const clamped = getClampedVideoTime(
-				trimmedTime,
-				videoRef.current,
-				trimEnd,
-			);
+			const clamped = getClampedVideoTime(trimmedTime, getMedia(), trimEnd);
 			setVideoTimeOnFrame(Math.max(clamped, trimStart), immediate);
 			setPlayheadOnFrame(Math.max(clamped, trimStart), immediate);
 		},
-		[setPlayheadOnFrame, setVideoTimeOnFrame],
+		[getMedia, setPlayheadOnFrame, setVideoTimeOnFrame],
 	);
 
 	const togglePlayPause = useCallback(() => {
-		const videoElement = videoRef.current;
+		const videoElement = getMedia();
 		if (!videoElement) return;
 		if (videoElement.paused) {
+			const { keepRanges: ranges } = getTimelineEditSpec(stateRef.current);
+			const first = ranges.at(0);
+			const last = ranges.at(-1);
+			if (first && last && playheadRef.current >= last.end - 0.05)
+				videoElement.currentTime = first.start;
 			void videoElement.play();
 		} else {
 			videoElement.pause();
 		}
-	}, []);
+	}, [getMedia]);
 
 	const restoreCursorToPlayable = useCallback(
 		(time: number, finalState: VideoTimelineState) => {
@@ -1131,7 +1289,7 @@ export function EditVideoClient({
 				// Preview the frame at the trimmed edge, but leave the cursor put.
 				const clamped = getClampedVideoTime(
 					time,
-					videoRef.current,
+					getMedia(),
 					baseState.duration,
 				);
 				setVideoTimeOnFrame(clamped);
@@ -1173,7 +1331,7 @@ export function EditVideoClient({
 			// freezes for the rest of the session.
 			window.addEventListener("pointercancel", handlePointerUp, { once: true });
 		},
-		[commitState, restoreCursorToPlayable, setVideoTimeOnFrame],
+		[commitState, getMedia, restoreCursorToPlayable, setVideoTimeOnFrame],
 	);
 
 	const updateZoomAround = useCallback(
@@ -1248,7 +1406,7 @@ export function EditVideoClient({
 		let detachVideoListeners: (() => void) | null = null;
 
 		const attachVideoListeners = () => {
-			const videoElement = videoRef.current;
+			const videoElement = getMedia();
 			if (!videoElement) {
 				frameId = requestAnimationFrame(attachVideoListeners);
 				return;
@@ -1266,7 +1424,7 @@ export function EditVideoClient({
 				videoElement.muted = false;
 			};
 			const syncPlayhead = (updatePlayhead: boolean) => {
-				if (isMediaTimeHeld(videoElement)) return;
+				if (isEditorTimeHeld(videoElement)) return;
 				if (previewWithoutPlayheadRef.current) {
 					// Trimming a clip edge: scrub the preview but keep the cursor put.
 					return;
@@ -1299,6 +1457,13 @@ export function EditVideoClient({
 						: findNextPlayableTimeInRanges(currentTime, keepRanges);
 
 				if (nextTime === null) {
+					const end = keepRanges.at(-1)?.end;
+					if (videoElement.paused && !videoElement.ended && end !== undefined) {
+						if (Math.abs(currentTime - end) > 0.04)
+							videoElement.currentTime = end;
+						if (updatePlayhead) setPlayheadOnFrame(end, true);
+						return;
+					}
 					videoElement.pause();
 					videoElement.currentTime = keepRanges[0]?.start ?? 0;
 					setPlayheadOnFrame(videoElement.currentTime, true);
@@ -1347,6 +1512,14 @@ export function EditVideoClient({
 				syncPlayhead(true);
 			};
 
+			const syncActiveInsert = () =>
+				setActiveInsertId(
+					videoElement instanceof EditMedia
+						? videoElement.activeInsertId
+						: null,
+				);
+			videoElement.addEventListener("piecechange", syncActiveInsert);
+			syncActiveInsert();
 			videoElement.addEventListener("timeupdate", handleMediaTimeChange);
 			videoElement.addEventListener("seeking", handleMediaTimeChange);
 			videoElement.addEventListener("seeked", handleSeeked);
@@ -1362,6 +1535,7 @@ export function EditVideoClient({
 
 			detachVideoListeners = () => {
 				stopPlaybackFrames();
+				videoElement.removeEventListener("piecechange", syncActiveInsert);
 				videoElement.removeEventListener("timeupdate", handleMediaTimeChange);
 				videoElement.removeEventListener("seeking", handleMediaTimeChange);
 				videoElement.removeEventListener("seeked", handleSeeked);
@@ -1381,10 +1555,10 @@ export function EditVideoClient({
 			cancelAnimationFrame(frameId);
 			detachVideoListeners?.();
 		};
-	}, [keepRanges, setPlayheadOnFrame]);
+	}, [getMedia, keepRanges, setPlayheadOnFrame]);
 
 	useEffect(() => {
-		const videoElement = videoRef.current;
+		const videoElement = getMedia();
 		if (!videoElement) return;
 		const nextTime = findNextPlayableTime(videoElement.currentTime, editSpec);
 		if (
@@ -1393,7 +1567,7 @@ export function EditVideoClient({
 		) {
 			videoElement.currentTime = nextTime;
 		}
-	}, [editSpec]);
+	}, [editSpec, getMedia]);
 
 	useEffect(() => {
 		const container = scrollContainerRef.current;
@@ -1462,7 +1636,7 @@ export function EditVideoClient({
 		};
 
 		const handleKeyDown = (event: KeyboardEvent) => {
-			if (isFormTarget(event)) return;
+			if (isInsertOpen || isFormTarget(event)) return;
 			const isMeta = event.metaKey || event.ctrlKey;
 
 			if (event.key === " ") {
@@ -1535,6 +1709,7 @@ export function EditVideoClient({
 		handleRedo,
 		handleSplit,
 		handleUndo,
+		isInsertOpen,
 		playhead,
 		seekTo,
 		togglePlayPause,
@@ -1649,6 +1824,29 @@ export function EditVideoClient({
 							duration={video.duration}
 							showFloatingVolumeControl
 						/>
+						{insertSources.map(({ id, src }) => (
+							// biome-ignore lint/a11y/useMediaCaption: inserted footage has no captions of its own
+							<video
+								key={id}
+								ref={(element) => {
+									registerInsertElement(id, element);
+								}}
+								src={src}
+								crossOrigin="anonymous"
+								preload="auto"
+								playsInline
+								onClick={togglePlayPause}
+								onError={() =>
+									toast.error(
+										"This browser can't preview the inserted video. It will still be in the saved one.",
+									)
+								}
+								className={[
+									"absolute inset-0 z-10 size-full bg-black object-contain",
+									activeInsertId === id ? "" : "invisible",
+								].join(" ")}
+							/>
+						))}
 					</div>
 				</section>
 
@@ -1899,15 +2097,26 @@ export function EditVideoClient({
 				</div>
 
 				<div className="mt-4 flex items-center justify-between gap-3 px-1 sm:mt-5">
-					<button
-						type="button"
-						title="Split at the playhead (S)"
-						onClick={handleSplit}
-						className="inline-flex h-9 select-none items-center gap-1.5 rounded-full px-3.5 text-[13px] font-medium text-gray-12 transition hover:bg-gray-3 active:bg-gray-4"
-					>
-						<Scissors className="size-3.5" aria-hidden />
-						<span>Split</span>
-					</button>
+					<div className="flex items-center gap-1">
+						<button
+							type="button"
+							title="Split at the playhead (S)"
+							onClick={handleSplit}
+							className="inline-flex h-9 select-none items-center gap-1.5 rounded-full px-3.5 text-[13px] font-medium text-gray-12 transition hover:bg-gray-3 active:bg-gray-4"
+						>
+							<Scissors className="size-3.5" aria-hidden />
+							<span>Split</span>
+						</button>
+						<ToolButton
+							disabled={isSaving || isRestoring}
+							onClick={() => {
+								getMedia()?.pause();
+								setIsInsertOpen(true);
+							}}
+							icon={<Film className="size-3.5" aria-hidden />}
+							label="Insert video"
+						/>
+					</div>
 
 					<div className="flex items-center gap-3">
 						<div className="inline-flex items-baseline gap-1.5 font-mono text-[12px] tabular-nums">
@@ -1917,7 +2126,7 @@ export function EditVideoClient({
 							<span className="text-gray-9">/</span>
 							<span
 								className={
-									outputDuration < video.duration - 0.05
+									Math.abs(outputDuration - video.duration) > 0.05
 										? "font-semibold text-blue-600"
 										: "text-gray-10"
 								}
@@ -1978,10 +2187,19 @@ export function EditVideoClient({
 				<TranscriptSidebar
 					videoId={video.id}
 					videoRef={videoRef}
-					keepRanges={keepRanges}
+					keepRanges={videoKeepRanges}
 					onDeleteRanges={handleTranscriptDelete}
+					onSeek={seekToVideoTime}
 				/>
 			)}
+
+			<InsertVideoDialog
+				videoId={video.id}
+				open={isInsertOpen}
+				position={formatClock(outputPlayhead)}
+				onOpenChange={setIsInsertOpen}
+				onInsert={handleInsert}
+			/>
 
 			<Dialog
 				open={showRestoreConfirm}

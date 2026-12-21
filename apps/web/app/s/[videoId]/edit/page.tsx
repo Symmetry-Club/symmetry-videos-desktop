@@ -5,11 +5,9 @@ import { userIsPro } from "@cap/utils";
 import { Video } from "@cap/web-domain";
 import { eq } from "drizzle-orm";
 import { notFound } from "next/navigation";
+import { areStoredEditSpecsEquivalent } from "@/lib/video-edit-clips";
 import { isEditSourceKey } from "@/lib/video-edit-processing";
-import {
-	areEditSpecsEquivalent,
-	createIdentityEditSpec,
-} from "@/lib/video-edits";
+import { createIdentityEditSpec } from "@/lib/video-edits";
 import { EditUpgradeGate } from "./EditUpgradeGate";
 import { EditVideoClient } from "./EditVideoClient";
 import { EditRecovery } from "./edit-recovery";
@@ -94,7 +92,7 @@ export default async function EditVideoPage(props: {
 		.where(eq(videoEdits.videoId, videoId));
 
 	const hasExistingEdits = existingEdit
-		? !areEditSpecsEquivalent(
+		? !areStoredEditSpecsEquivalent(
 				existingEdit.editSpec,
 				createIdentityEditSpec(existingEdit.editSpec.sourceDuration),
 			)

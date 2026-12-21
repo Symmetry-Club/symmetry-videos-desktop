@@ -3,7 +3,17 @@ import type { VideoEditRange, VideoEditSpec } from "@cap/database/types";
 const EPSILON = 0.001;
 const MIN_RANGE_DURATION = 0.05;
 
+/**
+ * A stretch of footage on the editor timeline. `start`/`end` are times in its
+ * own media: the current video, or the inserted file. Pieces follow each other
+ * without gaps, so the timeline still reads as one source.
+ */
+export type VideoTimelinePiece = VideoEditRange & {
+	insert: { id: string; name: string } | null;
+};
+
 export type VideoTimelineState = {
+	pieces?: VideoTimelinePiece[];
 	duration: number;
 	trimStart: number;
 	trimEnd: number;
@@ -154,7 +164,9 @@ export function areTimelineStatesEquivalent(
 	if (
 		Math.abs(normalizedLeft.duration - normalizedRight.duration) > EPSILON ||
 		Math.abs(normalizedLeft.trimStart - normalizedRight.trimStart) > EPSILON ||
-		Math.abs(normalizedLeft.trimEnd - normalizedRight.trimEnd) > EPSILON
+		Math.abs(normalizedLeft.trimEnd - normalizedRight.trimEnd) > EPSILON ||
+		JSON.stringify(normalizedLeft.pieces) !==
+			JSON.stringify(normalizedRight.pieces)
 	) {
 		return false;
 	}
@@ -411,6 +423,7 @@ export function normalizeTimelineState(
 			: null;
 
 	return {
+		...(state.pieces ? { pieces: state.pieces } : {}),
 		duration,
 		trimStart: start,
 		trimEnd: end,

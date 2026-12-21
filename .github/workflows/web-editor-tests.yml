@@ -1,0 +1,44 @@
+# Tests of the web editor and its render. Upstream's own workflows were removed
+# from this repository, so this is where they run.
+name: web-editor-tests
+
+on:
+  push:
+    paths:
+      - "apps/web/**"
+      - "apps/media-server/**"
+      - "packages/**"
+      - ".github/workflows/web-editor-tests.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.4
+      - run: bun install --frozen-lockfile
+      - run: sudo apt-get update && sudo apt-get install -y ffmpeg
+      - name: Types
+        if: always()
+        run: bun run typecheck
+      - name: Render tests
+        if: always()
+        working-directory: apps/media-server
+        run: bun test src/__tests__/lib/media-edit.test.ts src/__tests__/routes/video.test.ts
+      - name: Web unit tests
+        if: always()
+        working-directory: apps/web
+        run: bun run test __tests__/unit
+      - name: Test lint
+        if: always()
+        run: bun run lint:tests

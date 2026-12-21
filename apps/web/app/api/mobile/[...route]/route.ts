@@ -111,15 +111,13 @@ import { enqueueVideoStorageNameSync } from "@/lib/sync-video-storage-names";
 import { shouldRefuseTorExit, type TorExitSurface } from "@/lib/tor-exit-gate";
 import { userPreferencesObject } from "@/lib/user-preferences-sql";
 import { canUserDownloadVideo } from "@/lib/video-download-permissions";
+import { areStoredEditSpecsEquivalent } from "@/lib/video-edit-clips";
 import {
 	restoreVideoToOriginalAsUser,
 	saveVideoEditsAsUser,
 	VideoEditError,
 } from "@/lib/video-edit-save";
-import {
-	areEditSpecsEquivalent,
-	createIdentityEditSpec,
-} from "@/lib/video-edits";
+import { createIdentityEditSpec } from "@/lib/video-edits";
 import { startVideoProcessingWorkflow } from "@/lib/video-processing";
 
 export const dynamic = "force-dynamic";
@@ -2437,7 +2435,7 @@ const getCapEdit = Effect.fn("Mobile.getCapEdit")(function* (
 				? ("busy" as const)
 				: ("available" as const);
 	const hasEdits = edit
-		? !areEditSpecsEquivalent(
+		? !areStoredEditSpecsEquivalent(
 				edit.editSpec,
 				createIdentityEditSpec(edit.editSpec.sourceDuration),
 			)

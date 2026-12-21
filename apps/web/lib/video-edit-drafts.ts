@@ -1,5 +1,6 @@
-import type { VideoTimelineState } from "@/lib/video-edits";
-import { normalizeTimelineState } from "@/lib/video-edits";
+import { isEditInsertId } from "@/lib/video-edit-processing";
+import type { VideoTimelinePiece, VideoTimelineState } from "@/lib/video-edits";
+import { normalizeTimelineState, roundEditTime } from "@/lib/video-edits";
 
 export type TimelineDraftStorage = Pick<
 	Storage,
@@ -30,9 +31,36 @@ function isStoredEditRange(value: unknown) {
 	);
 }
 
+function isStoredPiece(value: unknown): value is VideoTimelinePiece {
+	return (
+		isStoredEditRange(value) &&
+		isRecord(value) &&
+		(value.insert === null ||
+			(isRecord(value.insert) &&
+				typeof value.insert.id === "string" &&
+				isEditInsertId(value.insert.id) &&
+				typeof value.insert.name === "string"))
+	);
+}
+
+// Without insertions the timeline is as long as the video; with them, as long
+// as its pieces.
+function getDraftDuration(state: VideoTimelineState, videoDuration: number) {
+	return state.pieces
+		? roundEditTime(
+				state.pieces.reduce(
+					(total, piece) => total + piece.end - piece.start,
+					0,
+				),
+			)
+		: videoDuration;
+}
+
 function isStoredTimelineState(value: unknown): value is VideoTimelineState {
 	return (
 		isRecord(value) &&
+		(value.pieces === undefined ||
+			(Array.isArray(value.pieces) && value.pieces.every(isStoredPiece))) &&
 		isFiniteNumberValue(value.duration) &&
 		isFiniteNumberValue(value.trimStart) &&
 		isFiniteNumberValue(value.trimEnd) &&
@@ -64,7 +92,10 @@ export function serializeTimelineDraft(
 	const draft: StoredTimelineDraft = {
 		version: TIMELINE_DRAFT_VERSION,
 		duration,
-		state: normalizeTimelineState({ ...state, duration }),
+		state: normalizeTimelineState({
+			...state,
+			duration: getDraftDuration(state, duration),
+		}),
 	};
 	return JSON.stringify(draft);
 }
@@ -83,7 +114,10 @@ export function parseTimelineDraft(raw: string | null, duration: number) {
 		) {
 			return null;
 		}
-		return normalizeTimelineState({ ...parsed.state, duration });
+		return normalizeTimelineState({
+			...parsed.state,
+			duration: getDraftDuration(parsed.state, duration),
+		});
 	} catch {
 		return null;
 	}

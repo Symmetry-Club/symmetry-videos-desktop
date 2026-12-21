@@ -179,6 +179,23 @@ export type VideoEditSpec = {
 	keepRanges: VideoEditRange[];
 };
 
+export type VideoEditClip = VideoEditRange & {
+	insertId: string | null;
+};
+
+/**
+ * An edit that also plays footage from other videos. Clips are in playing
+ * order: `insertId: null` is a range of the preserved original, anything else
+ * a range of that inserted file. `sourceDuration` is still the original's.
+ */
+export type VideoEditClipsSpec = {
+	version: 2;
+	sourceDuration: number;
+	clips: VideoEditClip[];
+};
+
+export type StoredVideoEditSpec = VideoEditSpec | VideoEditClipsSpec;
+
 /**
  * Space metadata structure
  */
