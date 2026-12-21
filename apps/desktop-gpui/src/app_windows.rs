@@ -53,6 +53,9 @@ pub const CONTROLS_HEIGHT: f32 = 150.;
 pub const CONTROLS_BAR_HEIGHT: f32 = 64.;
 const CONTROLS_FIT_TO_ISSUE: bool = cfg!(any(target_os = "macos", windows));
 pub(crate) const CONTROLS_BOTTOM_OFFSET: f64 = 120.;
+/// Closer to the edge than elsewhere: the bar covers less of the video.
+#[cfg(target_os = "linux")]
+const IN_FRAME_BOTTOM_OFFSET: f64 = 12.;
 const TARGET_CONTROLS_OFFSET_Y: f64 = 48.;
 
 #[cfg(any(target_os = "macos", test))]
@@ -6346,6 +6349,9 @@ struct VisibleCapture {
     capture_scale: f64,
     /// The temporary Stop control reserved for this recording, by generation.
     stop_generation: Option<u64>,
+    /// The controls stay up although the recording may show them: this desktop
+    /// cannot leave a window out of a capture and has no free place for them.
+    in_frame: bool,
     /// The start as asked for, to run again with Cap hidden if the share
     /// turns out to be the controls' display.
     config: StartConfig,
@@ -6689,6 +6695,79 @@ fn visible_capture_for(config: &StartConfig, wayland: bool, cx: &mut App) -> Opt
         outputs,
         capture_scale,
         stop_generation: None,
+        in_frame: false,
+        config: config.clone(),
+    })
+}
+
+/// On wlroots desktops and Hyprland nothing can keep one window out of a
+/// capture, and hiding Cap leaves only a tray icon to start and stop with. The
+/// controls stay on screen there, clear of a recorded area where they fit and
+/// in the video otherwise.
+#[cfg(target_os = "linux")]
+fn in_frame_capture_for(
+    config: &StartConfig,
+    wayland: bool,
+    cx: &mut App,
+) -> Option<VisibleCapture> {
+    use crate::linux_controls_place::{Desktop, Place, Rect, Request, controls_place};
+
+    if !wayland
+        || floating::has_backend(wayland)
+        || !crate::linux_controls_place::wayland_has_layer_shell()
+    {
+        return None;
+    }
+    let area = match &config.target {
+        ScreenCaptureTarget::Display { .. } => None,
+        ScreenCaptureTarget::Area { bounds, .. } => Some(*bounds),
+        _ => return None,
+    };
+    let display = config.target.display()?;
+    let display_bounds = display.raw_handle().logical_bounds()?;
+    let outputs = output_map(cx)?;
+    let recorded = display.id();
+    let (left, top) = (display_bounds.position().x(), display_bounds.position().y());
+    let size = (f64::from(CONTROLS_WIDTH), f64::from(CONTROLS_HEIGHT));
+    let place = controls_place(&Request {
+        desktop: Desktop::LayerShell,
+        screens: &capture_screens(),
+        recorded: &recorded,
+        area: area.map(|bounds| {
+            Rect::new(
+                left + bounds.position().x(),
+                top + bounds.position().y(),
+                bounds.size().width(),
+                bounds.size().height(),
+            )
+        }),
+        preferred: None,
+        size,
+        bottom_offset: CONTROLS_BOTTOM_OFFSET,
+        gap: 16.,
+        growth: f64::from(crate::controls_window::linux_settings_growth()),
+    })
+    .unwrap_or_else(|| Place::At {
+        screen: recorded.clone(),
+        origin: (
+            left + ((display_bounds.size().width() - size.0) / 2.).max(0.),
+            top + (display_bounds.size().height() - size.1 - IN_FRAME_BOTTOM_OFFSET).max(0.),
+        ),
+    });
+    controls_window_for(Desktop::LayerShell, &place, 1., CONTROLS_HEIGHT, cx)?;
+    tracing::info!(?place, "recording with the controls on screen; the video may show them");
+    Some(VisibleCapture {
+        desktop: Desktop::LayerShell,
+        display,
+        area: area.is_some(),
+        place,
+        x11_recorded: None,
+        shared: None,
+        hidden: Vec::new(),
+        outputs,
+        capture_scale: 1.,
+        stop_generation: None,
+        in_frame: true,
         config: config.clone(),
     })
 }
@@ -6719,7 +6798,15 @@ fn hide_capture_neighbours(cx: &mut App) {
     let recorded = visible.display.id();
     let x11_recorded = visible.x11_recorded;
     let outputs = visible.outputs.clone();
+    // An Instant video has no camera track here: it shows the bubble itself.
+    let bubble: Option<gpui::AnyWindowHandle> = (visible.in_frame
+        && visible.config.mode == RecordingMode::Instant)
+        .then(|| cx.global::<AppWindows>().camera.map(Into::into))
+        .flatten();
     for window in capture_neighbours(cx) {
+        if Some(window) == bubble {
+            continue;
+        }
         let clear = match x11_recorded {
             Some(recorded) => window
                 .update(cx, |_, window, _| x11_root_rect(window))
@@ -6861,7 +6948,11 @@ pub(crate) fn visible_capture_before_arm(cx: &mut App) -> VisibleArm {
     if visible.x11_recorded.is_some() {
         return VisibleArm::Ready;
     }
+    let in_frame = visible.in_frame;
     let share = cap_recording::sources::screen_capture::take_wayland_share_place();
+    if in_frame {
+        return VisibleArm::Ready;
+    }
     let screens = capture_screens();
     let shared = share.and_then(|share| shared_screen(&screens, share.position, share.size));
     let desktop = visible.desktop;
@@ -6996,7 +7087,7 @@ fn pause_visible_capture_for_window(cx: &mut App) -> bool {
     if !cx
         .try_global::<AppWindows>()
         .and_then(|windows| windows.visible_capture.as_ref())
-        .is_some_and(|visible| visible.x11_recorded.is_none())
+        .is_some_and(|visible| visible.x11_recorded.is_none() && !visible.in_frame)
     {
         return false;
     }
@@ -7217,7 +7308,12 @@ pub fn begin_recording(mut config: StartConfig, cx: &mut App) {
         if !hide_cap
             && cx.global::<AppWindows>().controls.is_none()
             && let Some(visible) = visible_capture_for(&config, wayland, cx)
+                .or_else(|| in_frame_capture_for(&config, wayland, cx))
         {
+            if visible.in_frame && config.mode == RecordingMode::Instant {
+                config.camera = None;
+                config.camera_picture = None;
+            }
             if let Err(error) = refresh_linux_instant_camera(&mut config, cx) {
                 report_clean_capture_error(error, cx);
                 return;

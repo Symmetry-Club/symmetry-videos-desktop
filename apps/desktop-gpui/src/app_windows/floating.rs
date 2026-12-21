@@ -92,6 +92,14 @@ fn desktop(wayland: bool, name: &str) -> Option<Backend> {
     })
 }
 
+pub(super) fn has_backend(wayland: bool) -> bool {
+    desktop(
+        wayland,
+        &std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default(),
+    )
+    .is_some()
+}
+
 pub(crate) fn configured() -> Option<Backend> {
     let backend = desktop(
         cap_recording::screenshot::uses_wayland_portal(),
