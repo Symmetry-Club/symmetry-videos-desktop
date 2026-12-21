@@ -34,7 +34,10 @@ jobs:
       - name: Render tests
         if: always()
         working-directory: apps/media-server
-        run: bun test src/__tests__/lib/media-edit.test.ts src/__tests__/routes/video.test.ts
+        # Separately: the route tests mock modules for the whole process.
+        run: |
+          bun test src/__tests__/lib/media-edit.test.ts
+          bun test src/__tests__/routes/video.test.ts
       - name: Web unit tests
         if: always()
         working-directory: apps/web

@@ -368,7 +368,7 @@ describe("renderComposedVideo integration tests", () => {
 		expect(readLoudness(output.path, 5.3, 0.5)).toBeGreaterThan(1000);
 
 		await output.cleanup();
-	}, 60000);
+	});
 
 	test("gives a silent source sound when an inserted file has it", async () => {
 		const source = await probeVideo(`file://${TEST_VIDEO_NO_AUDIO}`);
@@ -386,7 +386,7 @@ describe("renderComposedVideo integration tests", () => {
 		expect(metadata.audioCodec).toBe("aac");
 		expect(Math.abs(metadata.duration - 1)).toBeLessThan(0.15);
 		await output.cleanup();
-	}, 60000);
+	});
 
 	test("refuses a clip whose file was not sent", async () => {
 		const metadata = await probeVideo(`file://${TEST_VIDEO_NO_AUDIO}`);

@@ -30,6 +30,9 @@ vi.mock("@/app/s/[videoId]/_components/CapVideoPlayer", () => ({
 vi.mock("@/app/s/[videoId]/_components/VideoDownloadMenu", () => ({
 	VideoDownloadMenu: () => null,
 }));
+vi.mock("@/app/s/[videoId]/edit/InsertVideoDialog", () => ({
+	InsertVideoDialog: () => null,
+}));
 vi.mock("@/app/s/[videoId]/edit/TranscriptSidebar", () => ({
 	TranscriptSidebar: () => null,
 }));

@@ -221,11 +221,6 @@ import {
 } from "@/lib/tor-exit-gate";
 import { transcribeVideo } from "@/lib/transcribe";
 import { currentVideoDownloadAccess } from "@/lib/video-download-access";
-import {
-	editVideoForAgent,
-	getVideoEditState,
-	restoreVideoForAgent,
-} from "@/lib/video-edit-agent";
 import { VideoEditError } from "@/lib/video-edit-error";
 import { startVideoProcessingWorkflow } from "@/lib/video-processing";
 import { isVideoStorageKey } from "@/lib/video-storage-key";
@@ -2821,10 +2816,12 @@ const normalizeTranscriptCues = (
 
 const runAgentCapEdit = Effect.fn("Agent.runCapEdit")(function* (
 	requestId: string,
-	run: () => ReturnType<typeof getVideoEditState>,
+	run: (
+		edits: typeof import("@/lib/video-edit-agent"),
+	) => ReturnType<typeof import("@/lib/video-edit-agent")["getVideoEditState"]>,
 ) {
 	const state = yield* Effect.tryPromise({
-		try: run,
+		try: async () => run(await import("@/lib/video-edit-agent")),
 		catch: (error) => {
 			if (!(error instanceof VideoEditError)) {
 				console.error("[agent] Video edit failed", error);
@@ -8102,8 +8099,8 @@ const AgentManagementHandlersLive = HttpApiBuilder.group(
 					Effect.gen(function* () {
 						const principal = yield* Agent.AgentPrincipal;
 						yield* requireScope(principal, "caps:read", requestId);
-						return yield* runAgentCapEdit(requestId, () =>
-							getVideoEditState(principal.id, path.id),
+						return yield* runAgentCapEdit(requestId, (edits) =>
+							edits.getVideoEditState(principal.id, path.id),
 						);
 					}),
 					requestId,
@@ -8117,8 +8114,8 @@ const AgentManagementHandlersLive = HttpApiBuilder.group(
 						yield* requireUserConfirmedRequest(requestId);
 						const principal = yield* Agent.AgentPrincipal;
 						yield* requireScope(principal, "caps:write", requestId);
-						return yield* runAgentCapEdit(requestId, () =>
-							editVideoForAgent(principal.id, path.id, payload),
+						return yield* runAgentCapEdit(requestId, (edits) =>
+							edits.editVideoForAgent(principal.id, path.id, payload),
 						);
 					}),
 					requestId,
@@ -8132,8 +8129,8 @@ const AgentManagementHandlersLive = HttpApiBuilder.group(
 						yield* requireUserConfirmedRequest(requestId);
 						const principal = yield* Agent.AgentPrincipal;
 						yield* requireScope(principal, "caps:write", requestId);
-						return yield* runAgentCapEdit(requestId, () =>
-							restoreVideoForAgent(principal.id, path.id),
+						return yield* runAgentCapEdit(requestId, (edits) =>
+							edits.restoreVideoForAgent(principal.id, path.id),
 						);
 					}),
 					requestId,
