@@ -1458,7 +1458,7 @@ export function EditVideoClient({
 
 				if (nextTime === null) {
 					const end = keepRanges.at(-1)?.end;
-					if (videoElement.paused && !videoElement.ended && end !== undefined) {
+					if (videoElement.paused && end !== undefined) {
 						if (Math.abs(currentTime - end) > 0.04)
 							videoElement.currentTime = end;
 						if (updatePlayhead) setPlayheadOnFrame(end, true);

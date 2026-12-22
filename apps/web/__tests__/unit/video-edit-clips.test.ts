@@ -209,6 +209,7 @@ describe("stored edit specs", () => {
 		).toEqual({
 			version: 2,
 			sourceDuration: 10,
+			keepRanges: [{ start: 5, end: 10 }],
 			clips: [inserted(A, 0, 4), original(5, 10)],
 		});
 	});
@@ -226,6 +227,7 @@ describe("stored edit specs", () => {
 		expect(composeStoredEditSpecs(previous, next)).toEqual({
 			version: 2,
 			sourceDuration: 12,
+			keepRanges: [{ start: 0, end: 12 }],
 			clips: [
 				original(0, 5),
 				inserted(A, 0, 1),

@@ -187,10 +187,13 @@ export type VideoEditClip = VideoEditRange & {
  * An edit that also plays footage from other videos. Clips are in playing
  * order: `insertId: null` is a range of the preserved original, anything else
  * a range of that inserted file. `sourceDuration` is still the original's.
+ * `keepRanges` repeats the original's ranges for releases that only read
+ * version 1, whose share page fails without it.
  */
 export type VideoEditClipsSpec = {
 	version: 2;
 	sourceDuration: number;
+	keepRanges: VideoEditRange[];
 	clips: VideoEditClip[];
 };
 

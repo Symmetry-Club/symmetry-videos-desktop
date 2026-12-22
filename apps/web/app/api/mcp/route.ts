@@ -73,7 +73,9 @@ async function handlePost(request: Request) {
 	const origin = request.headers.get("origin");
 	if (origin && !allowedOrigins().has(origin))
 		return new Response(null, { status: 403 });
-	if (new URL(request.url).origin !== mcpIssuer())
+	// Self-hosted, request.url is the container's own address, not the one asked for.
+	const host = request.headers.get("host") ?? new URL(request.url).host;
+	if (host !== new URL(mcpIssuer()).host)
 		return new Response(null, { status: 421 });
 	const authorization = request.headers.get("authorization");
 	const principal = await authenticateMcpBearer(authorization);

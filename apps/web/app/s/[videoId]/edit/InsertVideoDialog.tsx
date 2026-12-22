@@ -95,7 +95,8 @@ function ListedVideoButton({
 					alt=""
 					imageStatus={imageStatus}
 					setImageStatus={setImageStatus}
-					containerClass="!rounded-md"
+					containerClass="!rounded-md !border-b-0"
+					imageClass="!rounded-md"
 				/>
 			</div>
 			<span className="min-w-0 flex-1 truncate text-[13px] font-medium text-gray-12">

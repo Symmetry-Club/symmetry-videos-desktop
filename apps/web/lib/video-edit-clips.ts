@@ -70,7 +70,15 @@ export function createStoredEditSpec(
 	);
 	return isCutOfOriginal
 		? normalizeKeepRanges(merged, duration)
-		: { version: 2, sourceDuration: duration, clips: merged };
+		: {
+				version: 2,
+				sourceDuration: duration,
+				keepRanges: normalizeKeepRanges(
+					merged.filter((clip) => clip.insertId === null),
+					duration,
+				).keepRanges,
+				clips: merged,
+			};
 }
 
 export function areStoredEditSpecsEquivalent(

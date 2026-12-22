@@ -4,8 +4,14 @@ vi.mock("server-only", () => ({}));
 vi.mock("@/lib/mcp-auth", () => ({
 	authenticateMcpBearer: async (authorization: string | null) =>
 		authorization === "Bearer valid"
-			? { userId: "owner", clientId: "client" }
-			: null,
+			? { userId: "owner", clientId: "client", scopes: ["caps:read"] }
+			: authorization === "Bearer writer"
+				? {
+						userId: "owner",
+						clientId: "cap-cli",
+						scopes: ["caps:read", "caps:write"],
+					}
+				: null,
 	mcpIssuer: () => "https://cap.so",
 	mcpResource: () => "https://cap.so/api/mcp",
 	mcpProtectedResourceMetadataUrl: () =>
@@ -108,6 +114,36 @@ describe("hosted MCP transport", () => {
 				"resource_metadata",
 			);
 		}
+	});
+
+	it("answers behind a proxy that keeps the public Host", async () => {
+		const proxied = new Request("http://0.0.0.0:3000/api/mcp", {
+			method: "POST",
+			headers: {
+				Host: "cap.so",
+				Authorization: "Bearer invalid",
+				"Content-Type": "application/json",
+			},
+			body: "{}",
+		});
+		expect((await POST(proxied)).status).toBe(401);
+		proxied.headers.set("Host", "elsewhere.example");
+		expect((await POST(proxied)).status).toBe(421);
+	});
+
+	it("offers the edit tools only to a key that can write", async () => {
+		const list = async (token: string) =>
+			(
+				await POST(
+					request(
+						{ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} },
+						token,
+					),
+				)
+			).text();
+
+		expect(await list("writer")).toContain("caps_edit_restore");
+		expect(await list("valid")).not.toContain("caps_edit");
 	});
 
 	it("keeps host, origin, media type, and body limits ahead of MCP dispatch", async () => {
