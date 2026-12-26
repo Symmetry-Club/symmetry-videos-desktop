@@ -29,17 +29,20 @@ const index = (overrides: Record<string, unknown> = {}) => ({
 
 describe("adaptive stream", () => {
 	it("reads the byte ranges one after another, from the end of the init segment", () => {
-		const playlist = renditionPlaylist({
-			...rendition(),
-			url: "https://storage.test/low.mp4?X-Amz-Signature=1",
-		});
+		const playlist = renditionPlaylist(
+			{
+				...rendition(),
+				url: "https://storage.test/low.mp4?X-Amz-Signature=1",
+			},
+			"blob:init",
+		);
 		expect(playlist.match(/#EXT-X-BYTERANGE:.*/g)).toEqual([
 			"#EXT-X-BYTERANGE:100@4",
 			"#EXT-X-BYTERANGE:200@104",
 			"#EXT-X-BYTERANGE:300@304",
 			"#EXT-X-BYTERANGE:50@604",
 		]);
-		expect(playlist).toContain('URI="data:video/mp4;base64,YWJjZA=="');
+		expect(playlist).toContain('URI="blob:init"');
 		expect(playlist.trimEnd().endsWith("#EXT-X-ENDLIST")).toBe(true);
 	});
 

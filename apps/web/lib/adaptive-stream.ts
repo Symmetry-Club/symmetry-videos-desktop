@@ -101,6 +101,7 @@ export function measureBandwidth(
 
 export function renditionPlaylist(
 	rendition: AdaptiveRendition & { url: string },
+	initUrl: string,
 ): string {
 	const { durations, init, sizes, url } = rendition;
 	const lines = [
@@ -110,7 +111,7 @@ export function renditionPlaylist(
 		"#EXT-X-MEDIA-SEQUENCE:0",
 		"#EXT-X-PLAYLIST-TYPE:VOD",
 		"#EXT-X-INDEPENDENT-SEGMENTS",
-		`#EXT-X-MAP:URI="data:video/mp4;base64,${init}"`,
+		`#EXT-X-MAP:URI="${initUrl}"`,
 	];
 	let offset = initLength(init);
 	sizes.forEach((size, index) => {
@@ -145,16 +146,25 @@ export function createAdaptivePlaylists(stream: AdaptiveStream): {
 	revoke: () => void;
 } {
 	const urls: string[] = [];
-	const publish = (text: string) => {
-		const url = URL.createObjectURL(
-			new Blob([text], { type: "application/vnd.apple.mpegurl" }),
-		);
+	const publish = (
+		content: BlobPart,
+		type = "application/vnd.apple.mpegurl",
+	) => {
+		const url = URL.createObjectURL(new Blob([content], { type }));
 		urls.push(url);
 		return url;
 	};
 	const masterUrl = publish(
 		masterPlaylist(stream, (rendition) =>
-			publish(renditionPlaylist(rendition)),
+			publish(
+				renditionPlaylist(
+					rendition,
+					publish(
+						Uint8Array.from(atob(rendition.init), (char) => char.charCodeAt(0)),
+						"video/mp4",
+					),
+				),
+			),
 		),
 	);
 	return {

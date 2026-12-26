@@ -36,6 +36,7 @@ import { headers } from "next/headers";
 import { notFound, redirect } from "next/navigation";
 import { after } from "next/server";
 import { cache, type JSX } from "react";
+import { preconnect } from "react-dom";
 import {
 	getDashboardSpacesData,
 	type OrganizationSettings,
@@ -730,6 +731,11 @@ async function AuthorizedContent({
 	]).then(([overShareLimit, overDurationLimit, playbackPending]) =>
 		Boolean(overShareLimit || overDurationLimit || playbackPending),
 	);
+	// Opening the connection to the bucket takes three round trips, which on a
+	// mobile network is as long as downloading the first seconds of video.
+	const storageEndpoint = process.env.S3_PUBLIC_ENDPOINT;
+	if (storageEndpoint && URL.canParse(storageEndpoint))
+		preconnect(new URL(storageEndpoint).origin, { crossOrigin: "anonymous" });
 	const initialPlaybackSourcePromise =
 		!video.isScreenshot &&
 		!hasActiveUpload &&

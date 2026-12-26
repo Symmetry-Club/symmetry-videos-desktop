@@ -19,6 +19,9 @@ const RETRY_DELAY_MS = 1000;
 const MAX_RETRY_DELAY_MS = 5000;
 const MAX_MEDIA_RECOVERIES = 3;
 const MAX_STREAM_REFRESHES = 5;
+const MAX_FAILED_STARTS = 4;
+const FAST_DOWNLINK_MBPS = 5;
+const SLOW_ROUND_TRIP_MS = 200;
 
 // Safari on iPhone only has ManagedMediaSource, where a segment playlist has
 // been seen to freeze after a seek, so it keeps the MP4.
@@ -27,13 +30,30 @@ export const supportsAdaptivePlayback = () =>
 	typeof window.MediaSource !== "undefined" &&
 	Hls.isSupported();
 
+type NetworkEstimate = { downlink?: number; rtt?: number };
+
+// Chrome tells how fast the connection has been lately. Where it is known to be
+// fast, playback opens at full quality; otherwise on the lightest rendition,
+// which puts a picture on screen soonest, and the next two seconds already come
+// at whatever the connection can carry.
+export function startingQuality(network: NetworkEstimate | undefined) {
+	const { downlink = 0, rtt = 0 } = network ?? {};
+	return downlink >= FAST_DOWNLINK_MBPS && rtt <= SLOW_ROUND_TRIP_MS
+		? {
+				startLevel: -1,
+				testBandwidth: false,
+				abrEwmaDefaultEstimate: downlink * 700_000,
+			}
+		: { startLevel: 0 };
+}
+
 export function adaptivePlayerConfig(started: boolean) {
 	return {
 		enableWorker: true,
 		preferManagedMediaSource: false,
-		// The lightest rendition puts a picture on screen soonest, and the next
-		// two seconds already come at whatever the connection can carry.
-		startLevel: 0,
+		...startingQuality(
+			(navigator as Navigator & { connection?: NetworkEstimate }).connection,
+		),
 		// After a jump there is nothing buffered, so the rendition chosen has to
 		// arrive within about a second rather than within the default four.
 		maxStarvationDelay: 1,
@@ -103,6 +123,8 @@ export function useAdaptivePlayback({
 		let mediaRecoveries = 0;
 		let refreshes = 0;
 		let refreshing = false;
+		let failedStarts = 0;
+		let hasLoadedMedia = false;
 
 		const clearRetry = () => {
 			if (retryTimer) clearTimeout(retryTimer);
@@ -157,6 +179,10 @@ export function useAdaptivePlayback({
 			}
 			if (!data.fatal) return;
 			if (data.type === Hls.ErrorTypes.NETWORK_ERROR) {
+				if (!hasLoadedMedia && ++failedStarts >= MAX_FAILED_STARTS) {
+					giveUp();
+					return;
+				}
 				clearRetry();
 				retryTimer = setTimeout(() => hls?.startLoad(), RETRY_DELAY_MS);
 				return;
@@ -180,6 +206,9 @@ export function useAdaptivePlayback({
 				startPosition: startPosition > 0 ? startPosition : -1,
 			});
 			hls.on(Hls.Events.ERROR, handleError);
+			hls.on(Hls.Events.FRAG_BUFFERED, () => {
+				hasLoadedMedia = true;
+			});
 			hls.loadSource(playlists.masterUrl);
 			hls.attachMedia(video);
 		};
