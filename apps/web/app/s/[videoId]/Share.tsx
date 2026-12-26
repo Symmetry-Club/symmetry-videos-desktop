@@ -23,6 +23,7 @@ import {
 } from "react";
 import type { OrganizationSettings } from "@/app/(org)/dashboard/dashboard-data";
 import { SignedImageUrl } from "@/components/SignedImageUrl";
+import type { AdaptiveStream } from "@/lib/adaptive-stream";
 import type { ShareDashboardDestination } from "@/lib/share-dashboard-destination";
 import type { SpaceUpNext } from "@/lib/space-up-next";
 import {
@@ -190,6 +191,7 @@ interface ShareProps {
 	upNext?: Promise<SpaceUpNext | null> | null;
 	initialPlaybackUrl?: Promise<string | null>;
 	serverPlaybackUrl?: string | null;
+	initialAdaptiveStream?: Promise<AdaptiveStream | null>;
 	posterUrl?: string | null;
 	comments: MaybePromise<CommentWithAuthor[]>;
 	views: MaybePromise<number>;
@@ -326,6 +328,7 @@ export const Share = ({
 	data,
 	initialPlaybackUrl,
 	serverPlaybackUrl = null,
+	initialAdaptiveStream,
 	posterUrl = null,
 	comments,
 	views,
@@ -640,6 +643,7 @@ export const Share = ({
 			return {
 				src: `/api/playlist?userId=${data.owner.id}&videoId=${data.id}&videoType=mp4`,
 				kind: "native",
+				adaptiveSrc: `/api/playlist?videoId=${data.id}&videoType=adaptive`,
 			};
 		}
 		if (sourceType === "desktopSegments") {
@@ -974,6 +978,7 @@ export const Share = ({
 													<ShareVideo
 														initialPlaybackUrl={initialPlaybackUrl}
 														serverPlaybackUrl={serverPlaybackUrl}
+														initialAdaptiveStream={initialAdaptiveStream}
 														posterUrl={posterUrl}
 														data={shareVideoData}
 														comments={comments}

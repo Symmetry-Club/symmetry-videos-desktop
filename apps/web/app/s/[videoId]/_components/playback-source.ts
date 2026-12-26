@@ -1,8 +1,11 @@
 "use client";
 
+import type { AdaptiveStream } from "@/lib/adaptive-stream";
+
 export type ResolvedPlaybackSource = {
 	url: string;
-	type: "mp4" | "raw";
+	type: "mp4" | "raw" | "adaptive";
+	stream?: AdaptiveStream;
 	supportsCrossOrigin: boolean;
 	fromInitialUrl?: true;
 	fromServer?: true;

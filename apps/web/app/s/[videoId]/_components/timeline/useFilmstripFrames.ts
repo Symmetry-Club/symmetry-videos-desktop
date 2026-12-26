@@ -1,6 +1,11 @@
 "use client";
 
 import { useEffect, useMemo, useRef, useState } from "react";
+import { createAdaptivePlaylists } from "@/lib/adaptive-stream";
+import {
+	fetchAdaptiveStream,
+	supportsAdaptivePlayback,
+} from "../adaptive-playback";
 import { captureVideoFrameDataUrl } from "../video-frame-thumbnail";
 import {
 	FILMSTRIP_MAX_HLS_SAMPLES,
@@ -21,6 +26,8 @@ import {
 export interface FilmstripSource {
 	src: string;
 	kind: "native" | "hls";
+	/** Offers lighter renditions of `src`, once they exist. */
+	adaptiveSrc?: string;
 }
 
 interface FramePool {
@@ -170,6 +177,7 @@ export function useFilmstripFrames({
 
 	const src = source?.src ?? null;
 	const kind = source?.kind ?? "native";
+	const adaptiveSrc = source?.adaptiveSrc;
 
 	useEffect(() => {
 		if (!src || tileCount <= 0 || !Number.isFinite(duration) || duration <= 0)
@@ -183,10 +191,13 @@ export function useFilmstripFrames({
 		let video: HTMLVideoElement | null = null;
 		let hls: HlsLike | null = null;
 		let cancelIdle: (() => void) | null = null;
+		let revokePlaylists: (() => void) | null = null;
 
 		const cleanupMedia = () => {
 			hls?.destroy();
 			hls = null;
+			revokePlaylists?.();
+			revokePlaylists = null;
 			if (video) {
 				video.removeAttribute("src");
 				video.load();
@@ -237,9 +248,24 @@ export function useFilmstripFrames({
 					video.playsInline = true;
 					video.preload = "metadata";
 
+					let playlistSrc = kind === "hls" ? src : null;
+					if (adaptiveSrc && supportsAdaptivePlayback()) {
+						const stream = await fetchAdaptiveStream(adaptiveSrc);
+						if (cancelled) return;
+						const lightest = stream?.renditions.at(-1);
+						if (lightest) {
+							const playlists = createAdaptivePlaylists({
+								renditions: [lightest],
+							});
+							playlistSrc = playlists.masterUrl;
+							revokePlaylists = playlists.revoke;
+						}
+					}
+
 					if (
-						kind === "hls" &&
-						!video.canPlayType("application/vnd.apple.mpegurl")
+						playlistSrc &&
+						(revokePlaylists ||
+							!video.canPlayType("application/vnd.apple.mpegurl"))
 					) {
 						try {
 							const HlsModule = (await import("hls.js")).default;
@@ -255,7 +281,7 @@ export function useFilmstripFrames({
 								maxMaxBufferLength: 8,
 								backBufferLength: 0,
 							});
-							instance.loadSource(src);
+							instance.loadSource(playlistSrc);
 							instance.attachMedia(video);
 							hls = instance;
 						} catch {
@@ -321,7 +347,7 @@ export function useFilmstripFrames({
 			cancelIdle?.();
 			cleanupMedia();
 		};
-	}, [src, kind, tileCount, duration, windowStart, windowEnd]);
+	}, [src, kind, adaptiveSrc, tileCount, duration, windowStart, windowEnd]);
 
 	return useMemo<FilmstripFrames>(() => {
 		if (!src || tileCount <= 0 || !Number.isFinite(duration) || duration <= 0)

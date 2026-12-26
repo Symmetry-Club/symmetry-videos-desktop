@@ -17,6 +17,7 @@ import {
 } from "@effect/platform";
 import { eq } from "drizzle-orm";
 import { Effect, Layer, Option, Schema } from "effect";
+import { readAdaptiveStream } from "@/lib/adaptive-playback";
 import { declaredPlaylistSeconds } from "@/lib/free-plan-declared-length";
 import { exceedsFreePlanMeasuredDuration } from "@/lib/free-plan-duration";
 import {
@@ -65,6 +66,7 @@ const GetPlaylistParams = Schema.Struct({
 		"master",
 		"mp4",
 		"raw-preview",
+		"adaptive",
 		"segments-master",
 		"segments-video",
 		"segments-audio",
@@ -316,6 +318,19 @@ const getPlaylistResponse = (
 		const mp4Key = isMp4Source
 			? source.getFileKey()
 			: `${video.ownerId}/${video.id}/result.mp4`;
+
+		if (urlParams.videoType === "adaptive") {
+			const stream = yield* readAdaptiveStream(video);
+			if (!stream)
+				return HttpServerResponse.empty({
+					status: 204,
+					headers: CACHE_CONTROL_HEADERS,
+				});
+			yield* measureBeforeServing(video, mp4Key, viewerIsOwner);
+			return yield* HttpServerResponse.json(stream, {
+				headers: CACHE_CONTROL_HEADERS,
+			}).pipe(Effect.mapError(() => new HttpApiError.InternalServerError()));
+		}
 
 		if (urlParams.videoType === "raw-preview") {
 			const rawFileKey = yield* resolveRawPreviewKey(video);

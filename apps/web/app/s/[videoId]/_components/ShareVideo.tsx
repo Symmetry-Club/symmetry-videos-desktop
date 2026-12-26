@@ -24,6 +24,7 @@ import {
 import { finalizeDesktopSegmentsRecording } from "@/actions/video/finalize-desktop-segments";
 import { trackEvent } from "@/app/utils/analytics";
 import { Tooltip } from "@/components/Tooltip";
+import type { AdaptiveStream } from "@/lib/adaptive-stream";
 import type { CheckoutSource } from "@/lib/checkout/plans";
 import type { ShareCallToAction } from "@/lib/share-call-to-action";
 import type { SpaceUpNext } from "@/lib/space-up-next";
@@ -118,6 +119,7 @@ export const ShareVideo = forwardRef<
 		};
 		initialPlaybackUrl?: Promise<string | null>;
 		serverPlaybackUrl?: string | null;
+		initialAdaptiveStream?: Promise<AdaptiveStream | null>;
 		posterUrl?: string | null;
 		comments: MaybePromise<CommentWithAuthor[]>;
 		chapters?: { title: string; start: number }[];
@@ -148,6 +150,7 @@ export const ShareVideo = forwardRef<
 			data,
 			initialPlaybackUrl,
 			serverPlaybackUrl = null,
+			initialAdaptiveStream,
 			posterUrl = null,
 			comments,
 			chapters = NO_CHAPTERS,
@@ -621,6 +624,8 @@ export const ShareVideo = forwardRef<
 							rawFallbackSrc={rawFallbackSrc}
 							initialPlaybackUrl={initialPlaybackUrl}
 							serverPlaybackUrl={serverPlaybackUrl}
+							adaptiveSrc={`/api/playlist?videoId=${data.id}&videoType=adaptive`}
+							initialAdaptiveStream={initialAdaptiveStream}
 							duration={data.duration}
 							defaultPlaybackSpeed={defaultPlaybackSpeed}
 							showPlaybackStatusBadge={showPlaybackStatusBadge}

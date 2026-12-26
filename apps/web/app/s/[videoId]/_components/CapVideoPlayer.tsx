@@ -4,7 +4,12 @@ import { LogoSpinner } from "@cap/ui";
 import { calculateStrokeDashoffset, getProgressCircleConfig } from "@cap/utils";
 import type { Video } from "@cap/web-domain";
 import { faPlay } from "@fortawesome/free-solid-svg-icons/faPlay";
-import { skipToken, useQuery, useQueryClient } from "@tanstack/react-query";
+import {
+	keepPreviousData,
+	skipToken,
+	useQuery,
+	useQueryClient,
+} from "@tanstack/react-query";
 import clsx from "clsx";
 import { AlertTriangleIcon, InfoIcon } from "lucide-react";
 import { AnimatePresence, motion } from "motion/react";
@@ -14,7 +19,13 @@ import { createPortal } from "react-dom";
 import { toast } from "sonner";
 import { retryVideoProcessing } from "@/actions/video/retry-processing";
 import { FontAwesomeIcon } from "@/components/FontAwesomeIcon";
+import type { AdaptiveStream } from "@/lib/adaptive-stream";
 import type { ShareCallToAction } from "@/lib/share-call-to-action";
+import {
+	fetchAdaptiveStream,
+	supportsAdaptivePlayback,
+	useAdaptivePlayback,
+} from "./adaptive-playback";
 import CommentStamp from "./CommentStamp";
 import { CallToActionOverlay } from "./call-to-action/CallToActionOverlay";
 import { bindCaptionTrackCueText } from "./caption-tracks";
@@ -114,6 +125,10 @@ interface Props {
 	// HTML and loads before hydration. Only set for Cap's own CDN.
 	serverPlaybackUrl?: string | null;
 	rawFallbackSrc?: string;
+	// Where the recording is offered in several qualities. Without it, or while
+	// they are still being made, the MP4 plays.
+	adaptiveSrc?: string;
+	initialAdaptiveStream?: Promise<AdaptiveStream | null>;
 	videoId: Video.VideoId;
 	chaptersSrc: string;
 	captionsSrc: string;
@@ -188,6 +203,8 @@ export function CapVideoPlayer({
 	initialPlaybackUrl,
 	serverPlaybackUrl = null,
 	rawFallbackSrc,
+	adaptiveSrc,
+	initialAdaptiveStream,
 	videoId,
 	chaptersSrc,
 	captionsSrc,
@@ -241,6 +258,7 @@ export function CapVideoPlayer({
 	const [playerDuration, setPlayerDuration] = useState(fallbackDuration ?? 0);
 	const [preferredSource, setPreferredSource] = useState<"mp4" | "raw">("mp4");
 	const [hasTriedRawFallback, setHasTriedRawFallback] = useState(false);
+	const [adaptiveFailed, setAdaptiveFailed] = useState(false);
 	const [iosLevelPatchedUrl, setIosLevelPatchedUrl] = useState<string | null>(
 		null,
 	);
@@ -250,6 +268,9 @@ export function CapVideoPlayer({
 	const initialPlaybackUrlUsed = useRef<Promise<string | null> | undefined>(
 		serverPlaybackUrl ? initialPlaybackUrl : undefined,
 	);
+	const initialAdaptiveStreamUsed = useRef<
+		Promise<AdaptiveStream | null> | undefined
+	>(undefined);
 	const hasRetriedInitialPlaybackSource = useRef(false);
 	const initialPlaybackSourceRetryPending = useRef(false);
 	const playbackToRestore = useRef<
@@ -304,10 +325,33 @@ export function CapVideoPlayer({
 			rawFallbackSrc,
 			enableCrossOrigin,
 			preferredSource,
+			adaptiveFailed,
 		],
 		queryFn: shouldDeferResolvedSource
 			? skipToken
 			: async () => {
+					if (
+						adaptiveSrc &&
+						!adaptiveFailed &&
+						preferredSource === "mp4" &&
+						supportsAdaptivePlayback()
+					) {
+						const useInitialStream =
+							initialAdaptiveStream !== undefined &&
+							initialAdaptiveStream !== initialAdaptiveStreamUsed.current;
+						if (useInitialStream)
+							initialAdaptiveStreamUsed.current = initialAdaptiveStream;
+						const stream = useInitialStream
+							? await initialAdaptiveStream.catch(() => null)
+							: await fetchAdaptiveStream(adaptiveSrc);
+						if (stream)
+							return {
+								url: adaptiveSrc,
+								type: "adaptive",
+								stream,
+								supportsCrossOrigin: true,
+							};
+					}
 					const useInitialUrl =
 						preferredSource === "mp4" &&
 						initialPlaybackUrl !== initialPlaybackUrlUsed.current;
@@ -333,6 +377,9 @@ export function CapVideoPlayer({
 						fromServer: true,
 					}
 				: undefined,
+		// The element has to stay mounted while the MP4 is looked up, since it
+		// holds the position the viewer had reached in the stream.
+		placeholderData: adaptiveFailed ? keepPreviousData : undefined,
 		refetchOnWindowFocus: false,
 		staleTime: Number.POSITIVE_INFINITY,
 		retry: false,
@@ -346,6 +393,7 @@ export function CapVideoPlayer({
 		setShowPlayButton(false);
 		setPreferredSource("mp4");
 		setHasTriedRawFallback(false);
+		setAdaptiveFailed(false);
 		hasRetriedInitialPlaybackSource.current = false;
 		initialPlaybackSourceRetryPending.current = false;
 		playbackToRestore.current = null;
@@ -468,6 +516,7 @@ export function CapVideoPlayer({
 					rawFallbackSrc,
 					enableCrossOrigin,
 					preferredSource,
+					adaptiveFailed,
 				],
 				fresh,
 			);
@@ -478,6 +527,7 @@ export function CapVideoPlayer({
 			intent.stop();
 		};
 	}, [
+		adaptiveFailed,
 		currentSourceType,
 		currentSourceUrl,
 		enableCrossOrigin,
@@ -673,6 +723,7 @@ export function CapVideoPlayer({
 
 		const handleError = () => {
 			if (initialPlaybackSourceRetryPending.current) return;
+			if (resolvedSrc.data?.type === "adaptive") return;
 			const sourceUrl = resolvedSrc.data?.url;
 			const sourceType = resolvedSrc.data?.type;
 			// A signed URL refused after the page sat open has expired; signing it
@@ -833,6 +884,13 @@ export function CapVideoPlayer({
 		videoRef.current,
 	]);
 
+	useAdaptivePlayback({
+		videoRef,
+		stream: resolvedSrc.data?.stream ?? null,
+		refreshUrl: adaptiveSrc,
+		onUnavailable: () => setAdaptiveFailed(true),
+	});
+
 	const isServerRenderedSource = Boolean(resolvedSrc.data?.fromServer);
 	useEffect(() => {
 		const video = videoRef.current;
@@ -920,12 +978,14 @@ export function CapVideoPlayer({
 					rawFallbackSrc,
 					enableCrossOrigin,
 					preferredSource,
+					adaptiveFailed,
 				],
 			});
 			onUploadComplete?.();
 		}
 		prevUploadProgress.current = uploadProgressRaw;
 	}, [
+		adaptiveFailed,
 		enableCrossOrigin,
 		onUploadComplete,
 		preferredSource,
@@ -1065,6 +1125,10 @@ export function CapVideoPlayer({
 					videoId={videoId}
 					preload={
 						!disablePreviewGif &&
+						// The GIF is far heavier than the first seconds of a light
+						// rendition and would hold them back on a slow connection.
+						(resolvedSrc.data?.type !== "adaptive" || videoLoaded) &&
+						!resolvedSrc.isPending &&
 						!hasActiveUpload &&
 						!hasPlayedOnce &&
 						!showUploadFailureOverlay &&
@@ -1082,7 +1146,11 @@ export function CapVideoPlayer({
 			)}
 			{resolvedSrc.data && (
 				<MediaPlayerVideo
-					src={iosLevelPatchedUrl ?? resolvedSrc.data.url}
+					src={
+						resolvedSrc.data.type === "adaptive"
+							? undefined
+							: (iosLevelPatchedUrl ?? resolvedSrc.data.url)
+					}
 					ref={videoRef}
 					onLoadedData={() => {
 						if (!isRefreshingInitialPlaybackSource) setVideoLoaded(true);

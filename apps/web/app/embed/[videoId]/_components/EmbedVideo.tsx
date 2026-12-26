@@ -300,6 +300,7 @@ export const EmbedVideo = forwardRef<
 							mediaPlayerClassName="w-full h-full"
 							videoSrc={videoSrc}
 							rawFallbackSrc={rawFallbackSrc}
+							adaptiveSrc={`/api/playlist?videoId=${data.id}&videoType=adaptive`}
 							duration={data.duration}
 							showPlaybackStatusBadge={showPlaybackStatusBadge}
 							disableCaptions={captionsDisabled}

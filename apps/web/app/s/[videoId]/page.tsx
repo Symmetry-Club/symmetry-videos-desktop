@@ -42,6 +42,7 @@ import {
 	type Spaces,
 } from "@/app/(org)/dashboard/dashboard-data";
 import { getUser } from "@/app/utils/auth";
+import { getAdaptiveStream } from "@/lib/adaptive-playback";
 import { isAiConfigured } from "@/lib/ai/provider";
 import { completeDesktopSegmentsManifestAndQueue } from "@/lib/desktop-segments-recovery";
 import { isEarlyInstantPlaybackEnabled } from "@/lib/early-instant-playback";
@@ -748,6 +749,9 @@ async function AuthorizedContent({
 					return source;
 				})
 			: undefined;
+	const initialAdaptiveStreamPromise = initialPlaybackSourcePromise?.then(
+		(source) => (source ? getAdaptiveStream(video) : null),
+	);
 	const initialPlaybackUrlPromise = initialPlaybackSourcePromise?.then(
 		(source) => source?.url ?? null,
 	);
@@ -1217,6 +1221,7 @@ async function AuthorizedContent({
 				upNext={upNextPromise}
 				data={videoWithOrganizationInfo}
 				initialPlaybackUrl={initialPlaybackUrlPromise}
+				initialAdaptiveStream={initialAdaptiveStreamPromise}
 				serverPlaybackUrl={
 					serverPlaybackSource?.defaultStorage ? serverPlaybackSource.url : null
 				}
