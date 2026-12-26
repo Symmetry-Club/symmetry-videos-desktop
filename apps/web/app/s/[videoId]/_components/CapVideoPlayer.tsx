@@ -29,7 +29,10 @@ import {
 import CommentStamp from "./CommentStamp";
 import { CallToActionOverlay } from "./call-to-action/CallToActionOverlay";
 import { bindCaptionTrackCueText } from "./caption-tracks";
-import { resolveInitialPlaybackUrl } from "./initial-playback-url";
+import {
+	resolveInitialPlaybackUrl,
+	resolveServerPromise,
+} from "./initial-playback-url";
 import {
 	capturePlayback,
 	createSourceRefreshBudget,
@@ -342,7 +345,7 @@ export function CapVideoPlayer({
 						if (useInitialStream)
 							initialAdaptiveStreamUsed.current = initialAdaptiveStream;
 						const stream = useInitialStream
-							? await initialAdaptiveStream.catch(() => null)
+							? await resolveServerPromise(initialAdaptiveStream)
 							: await fetchAdaptiveStream(adaptiveSrc);
 						if (stream)
 							return {
