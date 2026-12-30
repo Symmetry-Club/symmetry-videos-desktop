@@ -17,6 +17,11 @@ export async function POST(request: Request) {
 			? body.email
 			: undefined;
 	const token = await issueAtlasToken(email);
+	if (token === "limited")
+		return NextResponse.json(
+			{ error: "rate_limited" },
+			{ status: 429, headers },
+		);
 	return token
 		? NextResponse.json(token, { headers })
 		: NextResponse.json({ error: "no_account" }, { status: 404, headers });

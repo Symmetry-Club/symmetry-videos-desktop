@@ -11,14 +11,17 @@ import {
 import { nanoId } from "@cap/database/helpers";
 import {
 	agentApiKeys,
+	organizations,
 	users,
 	videos,
 	videoViewerGrants,
 } from "@cap/database/schema";
 import { serverEnv } from "@cap/env";
 import type { Agent, User, Video } from "@cap/web-domain";
-import { and, eq, inArray, isNull, lte } from "drizzle-orm";
+import { and, count, eq, inArray, isNull, lte } from "drizzle-orm";
 import { createAgentAccessToken, hashAgentSecret } from "@/lib/agent-auth";
+
+import { linkAccessSettingsPatch } from "@/lib/link-access";
 
 export const ATLAS_KEY_NAME = "Atlas";
 export const ATLAS_TOKEN_LIFETIME_MS = 60 * 60 * 1000;
@@ -49,6 +52,7 @@ export const issueAtlasToken = async (emailInput: unknown) => {
 	const email = normalizeEmailAddress(emailInput);
 	if (
 		!isEmailShape(email) ||
+		!email.endsWith("@symmetry.club") ||
 		!isEmailAllowedForSignup(email, serverEnv().CAP_ALLOWED_SIGNUP_DOMAINS) ||
 		isBlockedAccountEmail(email)
 	)
@@ -76,6 +80,18 @@ export const issueAtlasToken = async (emailInput: unknown) => {
 					lte(agentApiKeys.expiresAt, now),
 				),
 			);
+		const [active] = await tx
+			.select({ total: count() })
+			.from(agentApiKeys)
+			.where(
+				and(
+					eq(agentApiKeys.userId, account.id),
+					eq(agentApiKeys.name, ATLAS_KEY_NAME),
+					isNull(agentApiKeys.revokedAt),
+				),
+			)
+			.for("update");
+		if (Number(active?.total ?? 0) >= 4) return "limited" as const;
 		const accessToken = createAgentAccessToken();
 		const expiresAt = new Date(now.getTime() + ATLAS_TOKEN_LIFETIME_MS);
 		await tx.insert(agentApiKeys).values({
@@ -136,9 +152,10 @@ export const parseViewerEmails = (value: unknown) => {
 	return [...emails];
 };
 
-export const emailsThatCannotSignIn = (emails: readonly string[]) =>
+export const outsideSymmetry = (emails: readonly string[]) =>
 	emails.filter(
 		(email) =>
+			!email.endsWith("@symmetry.club") ||
 			!isEmailAllowedForSignup(email, serverEnv().CAP_ALLOWED_SIGNUP_DOMAINS) ||
 			isBlockedAccountEmail(email),
 	);
@@ -178,3 +195,28 @@ export const changeVideoViewers = async (input: {
 	});
 	return listVideoViewers(input.videoId);
 };
+
+export async function setTeamLink(
+	videoId: Video.VideoId,
+	userId: User.UserId,
+	enabled: boolean,
+) {
+	return db().transaction(async (tx) => {
+		const [row] = await tx
+			.select({ domain: organizations.allowedEmailDomain })
+			.from(videos)
+			.innerJoin(organizations, eq(videos.orgId, organizations.id))
+			.where(and(eq(videos.id, videoId), eq(videos.ownerId, userId)))
+			.for("update");
+		if (
+			!row ||
+			(enabled && row.domain?.trim().toLowerCase() !== "symmetry.club")
+		)
+			return false;
+		await tx
+			.update(videos)
+			.set({ public: enabled, settings: linkAccessSettingsPatch(null) })
+			.where(and(eq(videos.id, videoId), eq(videos.ownerId, userId)));
+		return true;
+	});
+}
