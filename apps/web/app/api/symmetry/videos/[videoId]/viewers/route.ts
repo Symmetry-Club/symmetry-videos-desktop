@@ -5,10 +5,11 @@ import { NextResponse } from "next/server";
 import { authenticateMcpBearer } from "@/lib/mcp-auth";
 import {
 	changeVideoViewers,
-	emailsThatCannotSignIn,
 	isVideoOwner,
 	listVideoViewers,
+	outsideSymmetry,
 	parseViewerEmails,
+	setTeamLink,
 } from "@/lib/symmetry-atlas";
 
 export const dynamic = "force-dynamic";
@@ -74,6 +75,21 @@ export async function PATCH(
 	const body: unknown = await request.json().catch(() => null);
 	if (typeof body !== "object" || body === null)
 		return failure(400, "INVALID_REQUEST", "Send add or remove");
+	if ("teamLink" in body) {
+		if (typeof body.teamLink !== "boolean" || Object.keys(body).length !== 1)
+			return failure(400, "INVALID_REQUEST", "Send teamLink alone");
+		if (!(await setTeamLink(owner.videoId, owner.userId, body.teamLink)))
+			return failure(
+				403,
+				"FORBIDDEN",
+				"This organization does not restrict links to Symmetry",
+			);
+		revalidatePath(`/s/${owner.videoId}`);
+		return NextResponse.json(
+			{ id: owner.videoId, teamLink: body.teamLink },
+			{ headers },
+		);
+	}
 	const add = parseViewerEmails("add" in body ? body.add : undefined);
 	const remove = parseViewerEmails("remove" in body ? body.remove : undefined);
 	if (!add || !remove || add.length + remove.length === 0)
@@ -82,12 +98,12 @@ export async function PATCH(
 			"INVALID_REQUEST",
 			"add and remove are lists of email addresses",
 		);
-	const refused = emailsThatCannotSignIn(add);
+	const refused = outsideSymmetry(add);
 	if (refused.length > 0)
 		return failure(
 			400,
 			"INVALID_REQUEST",
-			"These addresses cannot sign in here, so they could never watch it",
+			"Atlas only invites Symmetry accounts",
 			{ emails: refused },
 		);
 	const viewers = await changeVideoViewers({ ...owner, add, remove });

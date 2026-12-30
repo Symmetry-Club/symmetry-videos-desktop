@@ -12,6 +12,8 @@ const state = vi.hoisted(() => ({
 	inserted: [] as Record<string, unknown>[],
 	revoked: 0,
 	deleted: 0,
+	active: 0,
+	domain: "symmetry.club" as string | null,
 	auth: null as { userId: string; scopes: string[] } | null,
 }));
 
@@ -23,7 +25,11 @@ vi.mock("@cap/database", () => {
 	const executor = {
 		select: (columns: Record<string, unknown>) => ({
 			from: () => ({
+				innerJoin: () => ({
+					where: () => ({ for: async () => [{ domain: state.domain }] }),
+				}),
 				where: () => ({
+					for: async () => [{ total: state.active }],
 					limit: () =>
 						Object.assign(
 							Promise.resolve(state.owner ? [{ ownerId: state.owner }] : []),
@@ -103,10 +109,28 @@ beforeEach(() => {
 	state.inserted = [];
 	state.revoked = 0;
 	state.deleted = 0;
+	state.active = 0;
+	state.domain = "symmetry.club";
 	state.auth = { userId: "ana", scopes: ["caps:read", "caps:write"] };
 });
 
 describe("atlas token", () => {
+	it("bounds active keys even across Atlas restarts", async () => {
+		state.active = 4;
+		expect((await askToken("ana@symmetry.club")).status).toBe(429);
+		expect(state.inserted).toHaveLength(0);
+	});
+	it("never enables a link without the team domain", async () => {
+		state.domain = null;
+		expect((await changeViewers({ teamLink: true })).status).toBe(403);
+		state.domain = "other.example";
+		expect((await changeViewers({ teamLink: true })).status).toBe(403);
+		expect(state.revoked).toBe(0);
+		expect((await changeViewers({ teamLink: false })).status).toBe(200);
+		state.domain = "symmetry.club";
+		expect((await changeViewers({ teamLink: true })).status).toBe(200);
+	});
+
 	it("gives a one-hour key of that person, stored only as a hash", async () => {
 		const before = Date.now();
 		const response = await askToken(" Ana@Symmetry.club ");
@@ -182,7 +206,7 @@ describe("viewers of a video", () => {
 		expect(state.inserted).toHaveLength(0);
 	});
 
-	it("adds and removes people, and refuses who could never sign in", async () => {
+	it("adds and removes teammates and refuses external addresses", async () => {
 		const added = await changeViewers({
 			add: ["Bea@symmetry.club", "bea@symmetry.club"],
 			remove: ["leo@symmetry.club"],
