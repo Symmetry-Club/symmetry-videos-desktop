@@ -132,6 +132,14 @@ function createServerEnv() {
 					"Required to enable trusted-proxy auth: a non-blank shared secret the proxy must send as 'x-trusted-proxy-secret'. Unset or blank disables the provider. Keep this server-side, never in browser code.",
 				),
 
+			/// Atlas (Symmetry)
+			SYMMETRY_ATLAS_SERVICE_TOKEN: z
+				.string()
+				.optional()
+				.describe(
+					"Shared secret (32 characters or more) with which Atlas asks for a short-lived key of one person, by email, to act as them in the agent API. Unset or shorter disables it.",
+				),
+
 			/// Settings
 			CAP_VIDEOS_DEFAULT_PUBLIC: boolString(true).describe(
 				"Should videos be public or private by default",
