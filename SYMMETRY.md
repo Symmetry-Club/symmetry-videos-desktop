@@ -12,6 +12,8 @@ Changes from upstream:
 - automatic updates from Cap's CrabNebula feed turned off (`apps/desktop-gpui/src/updates.rs`, `tauri.conf.json`);
 - sign-in probes the default server for `state` support like any other server, since ours does not return it
   (`apps/desktop-gpui/src/sign_in.rs`);
+- on Hyprland and wlroots the recording controls stay on screen, and take their own size back when the desktop gives them
+  another (`apps/desktop-gpui/src/app_windows.rs`, `controls_window.rs`);
 - one build workflow, `.github/workflows/symmetry-videos.yml` (upstream workflows removed).
 
 Downloads and install steps: https://videos.symmetry.club/app

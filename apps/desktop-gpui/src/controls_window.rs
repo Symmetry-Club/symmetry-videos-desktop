@@ -176,6 +176,16 @@ pub(crate) fn linux_settings_growth() -> f32 {
         .max(0.)
 }
 
+/// The bar's window on Linux for a bar of `height`: never shorter than it
+/// opened.
+#[cfg(target_os = "linux")]
+fn linux_window_size(height: f32) -> gpui::Size<gpui::Pixels> {
+    gpui::size(
+        px(crate::app_windows::CONTROLS_WIDTH),
+        px(height.max(crate::app_windows::CONTROLS_HEIGHT)),
+    )
+}
+
 #[derive(Clone, Copy)]
 enum DestructiveAction {
     Restart,
@@ -287,6 +297,17 @@ impl ControlsWindow {
             })
     }
 
+    /// Asks for the window's own size again when the desktop gave it another.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn restore_size(&self, window: &mut Window) {
+        let expected = linux_window_size(self.fitted_height);
+        let actual = window.viewport_size();
+        if actual != expected {
+            tracing::warn!(?actual, ?expected, "the desktop resized the controls; restoring them");
+            window.resize(expected);
+        }
+    }
+
     fn fit_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let (issue, draw_tools) = separate_rows(
             self.issue(cx).is_some(),
@@ -312,10 +333,7 @@ impl ControlsWindow {
         // window takes the panel's height through gpui, never shrinking below
         // the height it opened at.
         #[cfg(target_os = "linux")]
-        window.resize(gpui::size(
-            px(crate::app_windows::CONTROLS_WIDTH),
-            px(height.max(crate::app_windows::CONTROLS_HEIGHT)),
-        ));
+        window.resize(linux_window_size(height));
         let Some(native) = crate::platform::native_window(window) else {
             return;
         };

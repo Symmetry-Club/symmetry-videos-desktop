@@ -7195,6 +7195,27 @@ fn watch_placed_controls(
     .detach();
 }
 
+/// Hyprland arranges every layer again when any of them changes, one it has
+/// only just been asked for included: that one still has no size of its own and
+/// is told to fill the screen. gpui takes the size it is told, and the bar, drawn
+/// at the bottom of its window, ends up below the screen. The bar's size is
+/// Cap's to choose, so ask for it again whenever it is not the one in use.
+#[cfg(target_os = "linux")]
+fn keep_layer_controls_size(handle: WindowHandle<ControlsWindow>, cx: &mut App) {
+    cx.spawn(async move |cx| {
+        loop {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(100))
+                .await;
+            let open = handle.update(cx, |controls, window, _| controls.restore_size(window));
+            if open.is_err() {
+                return;
+            }
+        }
+    })
+    .detach();
+}
+
 /// A start is waiting for the last visible recording's Stop control to be
 /// released (see [`begin_recording`]).
 #[cfg(target_os = "linux")]
@@ -11202,6 +11223,14 @@ fn open_controls(
             .is_some_and(|visible| visible.desktop == crate::linux_controls_place::Desktop::Placed)
     {
         watch_placed_controls(*handle, display_id, cx);
+    }
+    #[cfg(target_os = "linux")]
+    if let Ok(handle) = &handle
+        && visible
+            .as_ref()
+            .is_some_and(|visible| matches!(visible.kind, Some(WindowKind::LayerShell(_))))
+    {
+        keep_layer_controls_size(*handle, cx);
     }
 
     match handle {
