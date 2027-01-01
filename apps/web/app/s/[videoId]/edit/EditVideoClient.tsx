@@ -1239,13 +1239,14 @@ export function EditVideoClient({
 			const timeline = timelineRef.current;
 			if (!timeline) return;
 
-			if (isOuter) setActiveHandle(edge);
 			const baseState = stateRef.current;
 			const rect = timeline.getBoundingClientRect();
 			const grabbedClip = getTimelineDisplaySegments(baseState).find(
 				(clip) => clip.id === clipId,
 			);
 			if (!grabbedClip || rect.width <= 0) return;
+
+			if (isOuter) setActiveHandle(edge);
 			// The handle sits beside the edge, not on it: without this, a press
 			// alone would already move the edge by the distance between both.
 			const grabOffset =
