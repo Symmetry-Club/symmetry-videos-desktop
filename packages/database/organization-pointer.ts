@@ -149,6 +149,53 @@ export async function insertPersonalOrganization(
 	return { id: organizationId, name: PERSONAL_ORGANIZATION_NAME };
 }
 
+// Self-hosted for one company: a teammate nobody had added yet used to start in
+// a personal organization, which has no allowed domain, so their videos opened
+// for anyone with the link. They join the company's organization instead.
+export async function joinTeamOrganization(
+	tx: Transaction,
+	user: { id: User.UserId; email: string },
+	teamOrganizationId: string | undefined,
+): Promise<UsableOrganization | null> {
+	if (!teamOrganizationId) return null;
+	const [organization] = await tx
+		.select({
+			id: organizations.id,
+			name: organizations.name,
+			allowedEmailDomain: organizations.allowedEmailDomain,
+		})
+		.from(organizations)
+		.where(
+			and(
+				eq(
+					organizations.id,
+					Organisation.OrganisationId.make(teamOrganizationId),
+				),
+				isNull(organizations.tombstoneAt),
+			),
+		)
+		.limit(1);
+	const domain = user.email.split("@").pop()?.toLowerCase();
+	const allowed = (organization?.allowedEmailDomain ?? "")
+		.split(",")
+		.map((entry) => entry.trim().toLowerCase());
+	if (!organization || !domain || !allowed.includes(domain)) return null;
+	await tx.insert(organizationMembers).values({
+		id: nanoId(),
+		organizationId: organization.id,
+		userId: user.id,
+		role: "member",
+	});
+	await tx
+		.update(users)
+		.set({
+			activeOrganizationId: organization.id,
+			defaultOrgId: organization.id,
+		})
+		.where(eq(users.id, user.id));
+	return { id: organization.id, name: organization.name };
+}
+
 // Locking the user row first makes concurrent callers (two tabs, extension and
 // web at once) queue here, and the checks below then read what the first one
 // committed, so only one personal organization is created.

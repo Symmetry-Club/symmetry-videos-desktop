@@ -7,7 +7,10 @@ import type { MySql2Database } from "drizzle-orm/mysql2";
 import type { Adapter } from "next-auth/adapters";
 import { nanoId } from "../helpers.ts";
 import { enqueueLoopsSync } from "../loops/queue.ts";
-import { insertPersonalOrganization } from "../organization-pointer.ts";
+import {
+	insertPersonalOrganization,
+	joinTeamOrganization,
+} from "../organization-pointer.ts";
 import {
 	accounts,
 	organizationInvites,
@@ -118,6 +121,7 @@ export function DrizzleAdapter(
 	options?: {
 		getSsoIdentity: () => ValidatedSsoIdentity | null;
 		onUserCreated?: () => void;
+		teamOrganizationId?: string;
 	},
 ): Adapter {
 	return {
@@ -220,7 +224,12 @@ export function DrizzleAdapter(
 					return;
 				}
 
-				await insertPersonalOrganization(tx, userId);
+				const team = await joinTeamOrganization(
+					tx,
+					{ id: userId, email: normalizedEmail },
+					options?.teamOrganizationId,
+				);
+				if (!team) await insertPersonalOrganization(tx, userId);
 			});
 
 			if (userId === newUserId) {
