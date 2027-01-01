@@ -527,8 +527,10 @@ export function getTimelineDisplaySplitPoints(
 		if (!current || !next) continue;
 
 		const sourceTimes = [current.end];
-		if (Math.abs(current.end - next.start) > EPSILON) {
+		let time = current.end;
+		if (next.start - current.end > EPSILON) {
 			sourceTimes.push(next.start);
+			time = roundEditTime((current.end + next.start) / 2);
 		}
 
 		const splitIndices: number[] = [];
@@ -542,7 +544,6 @@ export function getTimelineDisplaySplitPoints(
 				point = sortedSplitPoints[splitIndex];
 			}
 		}
-		const time = roundEditTime((current.end + next.start) / 2);
 		markers.push({
 			id: `${roundEditTime(time)}:${sourceTimes.map(roundEditTime).join(":")}`,
 			time,
