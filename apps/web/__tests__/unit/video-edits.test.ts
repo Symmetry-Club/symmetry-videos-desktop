@@ -12,15 +12,13 @@ import {
 	findNextPlayableTime,
 	findNextPlayableTimeInRanges,
 	findPlayableRangeIndex,
-	getTimelineDisplayDuration,
 	getTimelineDisplaySegments,
 	getTimelineDisplaySplitPoints,
 	getTimelineKeepRanges,
+	getTimelineRemovedRanges,
 	getTimelineSegments,
 	mapOutputTimeToSourceTime,
 	mapSourceTimeToOutputTime,
-	mapTimelineDisplayTimeToSourceTime,
-	mapTimelineSourceTimeToDisplayTime,
 	normalizeKeepRanges,
 	pushTimelineHistory,
 	redoTimelineHistory,
@@ -180,7 +178,7 @@ describe("timeline editing", () => {
 		expect(getTimelineKeepRanges(deleted)).toEqual([{ start: 4, end: 10 }]);
 	});
 
-	it("collapses deleted segments out of the displayed timeline", () => {
+	it("leaves a deleted segment in its place as a gap", () => {
 		const splitState = splitTimelineAt(
 			splitTimelineAt(createTimelineState(10), 3),
 			7,
@@ -197,19 +195,15 @@ describe("timeline editing", () => {
 			{ start: 0, end: 3 },
 			{ start: 7, end: 10 },
 		]);
-		expect(getTimelineDisplayDuration(deleted)).toBe(6);
+		expect(getTimelineRemovedRanges(deleted)).toEqual([{ start: 3, end: 7 }]);
 		expect(
-			getTimelineDisplaySegments(deleted).map(
-				({ start, end, displayStart, displayEnd }) => ({
-					start,
-					end,
-					displayStart,
-					displayEnd,
-				}),
-			),
+			getTimelineDisplaySegments(deleted).map(({ start, end }) => ({
+				start,
+				end,
+			})),
 		).toEqual([
-			{ start: 0, end: 3, displayStart: 0, displayEnd: 3 },
-			{ start: 7, end: 10, displayStart: 3, displayEnd: 6 },
+			{ start: 0, end: 3 },
+			{ start: 7, end: 10 },
 		]);
 		expect(
 			getTimelineDisplaySplitPoints(deleted).map(
@@ -219,12 +213,10 @@ describe("timeline editing", () => {
 					splitIndices,
 				}),
 			),
-		).toEqual([{ time: 3, sourceTimes: [3, 7], splitIndices: [0, 1] }]);
-		expect(mapTimelineSourceTimeToDisplayTime(deleted, 7)).toBe(3);
-		expect(mapTimelineDisplayTimeToSourceTime(deleted, 3)).toBe(3);
+		).toEqual([{ time: 5, sourceTimes: [3, 7], splitIndices: [0, 1] }]);
 	});
 
-	it("preserves display offsets and split indices across trimmed deletions", () => {
+	it("keeps every clip and split where it is across trimmed deletions", () => {
 		const state = {
 			...createTimelineState(20),
 			trimStart: 2,
@@ -240,22 +232,24 @@ describe("timeline editing", () => {
 		};
 
 		expect(
-			getTimelineDisplaySegments(state).map(
-				({ start, end, displayStart, displayEnd, selected }) => ({
-					start,
-					end,
-					displayStart,
-					displayEnd,
-					selected,
-				}),
-			),
+			getTimelineDisplaySegments(state).map(({ start, end, selected }) => ({
+				start,
+				end,
+				selected,
+			})),
 		).toEqual([
-			{ start: 3, end: 4, displayStart: 1, displayEnd: 2, selected: false },
-			{ start: 4, end: 6, displayStart: 2, displayEnd: 4, selected: false },
-			{ start: 8, end: 9, displayStart: 4, displayEnd: 5, selected: true },
-			{ start: 9, end: 10, displayStart: 5, displayEnd: 6, selected: false },
-			{ start: 12, end: 14, displayStart: 6, displayEnd: 8, selected: false },
-			{ start: 14, end: 17, displayStart: 8, displayEnd: 11, selected: false },
+			{ start: 3, end: 4, selected: false },
+			{ start: 4, end: 6, selected: false },
+			{ start: 8, end: 9, selected: true },
+			{ start: 9, end: 10, selected: false },
+			{ start: 12, end: 14, selected: false },
+			{ start: 14, end: 17, selected: false },
+		]);
+		expect(getTimelineRemovedRanges(state)).toEqual([
+			{ start: 0, end: 3 },
+			{ start: 6, end: 8 },
+			{ start: 10, end: 12 },
+			{ start: 17, end: 20 },
 		]);
 		expect(
 			getTimelineDisplaySplitPoints(state).map(
@@ -266,11 +260,11 @@ describe("timeline editing", () => {
 				}),
 			),
 		).toEqual([
-			{ time: 2, sourceTimes: [4], splitIndices: [1] },
-			{ time: 4, sourceTimes: [6, 8], splitIndices: [2, 3] },
-			{ time: 5, sourceTimes: [9], splitIndices: [4] },
-			{ time: 6, sourceTimes: [10, 12], splitIndices: [5, 6] },
-			{ time: 8, sourceTimes: [14], splitIndices: [7] },
+			{ time: 4, sourceTimes: [4], splitIndices: [1] },
+			{ time: 7, sourceTimes: [6, 8], splitIndices: [2, 3] },
+			{ time: 9, sourceTimes: [9], splitIndices: [4] },
+			{ time: 11, sourceTimes: [10, 12], splitIndices: [5, 6] },
+			{ time: 14, sourceTimes: [14], splitIndices: [7] },
 		]);
 	});
 
@@ -292,8 +286,8 @@ describe("timeline editing", () => {
 		).toEqual([
 			{ time: 1, sourceTimes: [1], splitIndices: [0, 1] },
 			{ time: 2, sourceTimes: [2], splitIndices: [2] },
-			{ time: 3, sourceTimes: [3, 7], splitIndices: [3, 4] },
-			{ time: 4, sourceTimes: [8], splitIndices: [5] },
+			{ time: 5, sourceTimes: [3, 7], splitIndices: [3, 4] },
+			{ time: 8, sourceTimes: [8], splitIndices: [5] },
 		]);
 	});
 
@@ -440,48 +434,72 @@ describe("timeline editing", () => {
 		).toEqual([{ start: 0, end: 10 }]);
 	});
 
-	it("carves (does not un-collapse) when the outer clip already has trimmed-off footage", () => {
-		// Front: delete [0,2] so the first visible clip is source 2-10.
-		const frontDeleted = deleteSelectedTimelineSegment(
-			selectTimelineSegment(
-				splitTimelineAt(createTimelineState(10), 2),
-				getTimelineSegments(splitTimelineAt(createTimelineState(10), 2))[0]
-					?.id ?? "",
-			),
-		);
-		const frontClip = getTimelineDisplaySegments(frontDeleted)[0];
-		if (!frontClip) throw new Error("Expected a leading clip");
-		const frontTrimmed = trimTimelineClipEdge(
-			frontDeleted,
-			frontClip.id,
-			"start",
-			4,
-		);
-		expect(getTimelineKeepRanges(frontTrimmed)).toEqual([
-			{ start: 4, end: 10 },
-		]);
-		// Display stays collapsed (6s), not ballooned back to 10s.
-		expect(getTimelineDisplayDuration(frontTrimmed)).toBe(6);
+	it("brings removed footage back when an edge is dragged outwards", () => {
+		const split = splitTimelineAt(createTimelineState(10), 4);
+		const drag = (
+			state: typeof split,
+			index: number,
+			edge: "start" | "end",
+			time: number,
+		) =>
+			trimTimelineClipEdge(
+				state,
+				getTimelineDisplaySegments(state)[index]?.id ?? "",
+				edge,
+				time,
+			);
 
-		// Back: delete [8,10] so the last visible clip is source 0-8.
-		const backDeleted = deleteSelectedTimelineSegment(
-			selectTimelineSegment(
-				splitTimelineAt(createTimelineState(10), 8),
-				getTimelineSegments(splitTimelineAt(createTimelineState(10), 8))[1]
-					?.id ?? "",
-			),
-		);
-		const backSegments = getTimelineDisplaySegments(backDeleted);
-		const backClip = backSegments[backSegments.length - 1];
-		if (!backClip) throw new Error("Expected a trailing clip");
-		const backTrimmed = trimTimelineClipEdge(
-			backDeleted,
-			backClip.id,
-			"end",
-			6,
-		);
-		expect(getTimelineKeepRanges(backTrimmed)).toEqual([{ start: 0, end: 6 }]);
-		expect(getTimelineDisplayDuration(backTrimmed)).toBe(6);
+		const bothSides = drag(drag(split, 1, "start", 7), 0, "end", 2);
+		expect(getTimelineRemovedRanges(bothSides)).toEqual([{ start: 2, end: 7 }]);
+
+		const partlyBack = drag(bothSides, 1, "start", 5);
+		expect(getTimelineRemovedRanges(partlyBack)).toEqual([
+			{ start: 2, end: 5 },
+		]);
+
+		const closed = drag(partlyBack, 1, "start", 0);
+		expect(getTimelineRemovedRanges(closed)).toEqual([]);
+		expect(
+			getTimelineDisplaySegments(closed).map(({ start, end }) => [start, end]),
+		).toEqual([
+			[0, 2],
+			[2, 10],
+		]);
+		expect(drag(closed, 1, "start", 2)).toEqual(closed);
+	});
+
+	it("brings back a deleted first or last clip from the outer edge", () => {
+		const split = splitTimelineAt(createTimelineState(10), 4);
+		const withoutClip = (index: number) =>
+			deleteSelectedTimelineSegment(
+				selectTimelineSegment(
+					split,
+					getTimelineSegments(split)[index]?.id ?? "",
+				),
+			);
+		const dragOnlyClip = (
+			state: typeof split,
+			edge: "start" | "end",
+			time: number,
+		) =>
+			getTimelineKeepRanges(
+				trimTimelineClipEdge(
+					state,
+					getTimelineDisplaySegments(state)[0]?.id ?? "",
+					edge,
+					time,
+				),
+			);
+
+		expect(dragOnlyClip(withoutClip(0), "start", 1)).toEqual([
+			{ start: 1, end: 10 },
+		]);
+		expect(dragOnlyClip(withoutClip(0), "start", 6)).toEqual([
+			{ start: 6, end: 10 },
+		]);
+		expect(dragOnlyClip(withoutClip(1), "end", 9)).toEqual([
+			{ start: 0, end: 9 },
+		]);
 	});
 
 	it("moves the global in/out point from the outermost clip edges", () => {

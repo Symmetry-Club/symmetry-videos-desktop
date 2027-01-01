@@ -22,11 +22,11 @@ import {
 	createTimelineHistory,
 	createTimelineState,
 	deleteTimelineRanges,
-	getTimelineDisplayDuration,
 	getTimelineDisplaySegments,
 	pushTimelineHistory,
 	setTimelineTrim,
 	splitTimelineAt,
+	trimTimelineClipEdge,
 	undoTimelineHistory,
 } from "@/lib/video-edits";
 
@@ -123,12 +123,31 @@ describe("insertTimelineVideo", () => {
 			inserted(A, 0, 2),
 			original(6, 12),
 		]);
-		expect(getTimelineDisplayDuration(state)).toBe(13);
 
 		const history = undoTimelineHistory(
 			pushTimelineHistory(createTimelineHistory(initial), state),
 		);
 		expect(history.entries[history.index]).toEqual(initial);
+	});
+
+	it("never grows a clip into the footage of another video", () => {
+		let state = deleteTimelineRanges(createTimelineState(12), [
+			{ start: 3, end: 5 },
+		]);
+		state = insertTimelineVideo(state, 5, clip(A, 4));
+		const [before, insertedClip, after] = getTimelineDisplaySegments(state);
+		if (!before || !insertedClip || !after)
+			throw new Error("Expected three clips");
+
+		const drag = (id: string, edge: "start" | "end", time: number) =>
+			getTimelineClips(trimTimelineClipEdge(state, id, edge, time));
+
+		expect(drag(insertedClip.id, "start", 4)).toEqual(getTimelineClips(state));
+		expect(drag(before.id, "end", 20)).toEqual([
+			original(0, 5),
+			inserted(A, 0, 4),
+			original(5, 12),
+		]);
 	});
 
 	it("inserts one video inside another", () => {

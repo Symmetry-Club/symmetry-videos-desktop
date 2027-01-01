@@ -67,15 +67,13 @@ import {
 	findNextPlayableTimeInRanges,
 	findPlayableRangeIndex,
 	getEditSpecOutputDuration,
-	getTimelineDisplayDuration,
 	getTimelineDisplaySegments,
 	getTimelineDisplaySplitPoints,
 	getTimelineEditSpec,
 	getTimelineKeepRanges,
+	getTimelineRemovedRanges,
 	getTimelineSegments,
 	mapSourceTimeToOutputTime,
-	mapTimelineDisplayTimeToSourceTime,
-	mapTimelineSourceTimeToDisplayTime,
 	pushTimelineHistory,
 	redoTimelineHistory,
 	removeTimelineDisplaySplitPoint,
@@ -274,16 +272,14 @@ function getClampedVideoTime(
 	return Math.min(Math.max(time, 0), upper);
 }
 
-function getTimelineSourceTimeFromClientX(
+function getTimelineTimeFromClientX(
 	clientX: number,
 	rect: DOMRect,
-	state: VideoTimelineState,
+	duration: number,
 ) {
-	const displayDuration = getTimelineDisplayDuration(state);
-	if (displayDuration <= 0 || rect.width <= 0) return 0;
+	if (duration <= 0 || rect.width <= 0) return 0;
 	const x = Math.min(Math.max(clientX - rect.left, 0), rect.width);
-	const displayTime = (x / rect.width) * displayDuration;
-	return mapTimelineDisplayTimeToSourceTime(state, displayTime);
+	return (x / rect.width) * duration;
 }
 
 function getInsertSrc(videoId: Video.VideoId, insertId: string) {
@@ -715,10 +711,8 @@ export function EditVideoClient({
 		() => segments.filter((segment) => !segment.deleted),
 		[segments],
 	);
-	const timelineDisplayDuration = useMemo(
-		() => getTimelineDisplayDuration(state),
-		[state],
-	);
+	const timelineDuration = state.duration;
+	const removedRanges = useMemo(() => getTimelineRemovedRanges(state), [state]);
 	const timelineDisplaySegments = useMemo(
 		() => getTimelineDisplaySegments(state),
 		[state],
@@ -757,14 +751,9 @@ export function EditVideoClient({
 	const thumbnailTimes = useMemo(
 		() =>
 			Array.from({ length: thumbnailCount }, (_, index) => {
-				const displayTime = getTimelineThumbnailTime(
-					index,
-					thumbnailCount,
-					timelineDisplayDuration,
-				);
 				const { insert, time } = mapTimelineTimeToPiece(
 					state,
-					mapTimelineDisplayTimeToSourceTime(state, displayTime),
+					getTimelineThumbnailTime(index, thumbnailCount, timelineDuration),
 				);
 				return {
 					key: getTimelineThumbnailKey(time, insert?.id ?? null),
@@ -772,7 +761,7 @@ export function EditVideoClient({
 					videoSrc: insert ? getInsertSrc(video.id, insert.id) : playbackSrc,
 				};
 			}),
-		[playbackSrc, thumbnailCount, state, timelineDisplayDuration, video.id],
+		[playbackSrc, thumbnailCount, state, timelineDuration, video.id],
 	);
 	const timelineFrames = useLazyTimelineThumbnails({
 		videoSrc: playbackSrc,
@@ -809,32 +798,12 @@ export function EditVideoClient({
 	const canUndo = history.index > 0;
 	const canRedo = history.index < history.entries.length - 1;
 	const visibleSegmentCount = timelineDisplaySegments.length;
-	const trimStartDisplayTime = mapTimelineSourceTimeToDisplayTime(
-		state,
-		state.trimStart,
-	);
-	const trimEndDisplayTime = mapTimelineSourceTimeToDisplayTime(
-		state,
-		state.trimEnd,
-	);
-	const trimStartPct = getTimePercent(
-		trimStartDisplayTime,
-		timelineDisplayDuration,
-	);
-	const trimEndPct = getTimePercent(
-		trimEndDisplayTime,
-		timelineDisplayDuration,
-	);
 	// Clamp the rendered cursor against the COMMITTED trim bounds, not the live
 	// draft: while dragging a trim edge past the paused cursor, the cursor must
 	// stay put rather than get dragged along with the moving handle.
 	const clampedPlayhead = Math.min(
 		Math.max(playhead, committedState.trimStart),
 		committedState.trimEnd,
-	);
-	const displayPlayhead = mapTimelineSourceTimeToDisplayTime(
-		state,
-		clampedPlayhead,
 	);
 	const isTrimming = activeHandle !== null || draftState !== null;
 	const outputDuration = useMemo(
@@ -1012,12 +981,10 @@ export function EditVideoClient({
 		const overlay = playheadOverlayRef.current;
 		if (!container || !overlay) return;
 		const fraction =
-			timelineDisplayDuration > 0
-				? displayPlayhead / timelineDisplayDuration
-				: 0;
+			timelineDuration > 0 ? clampedPlayhead / timelineDuration : 0;
 		const x = fraction * container.scrollWidth - container.scrollLeft;
 		overlay.style.transform = `translate3d(${x}px, 0, 0) translateX(-50%)`;
-	}, [displayPlayhead, timelineDisplayDuration]);
+	}, [clampedPlayhead, timelineDuration]);
 
 	const commitState = useCallback((nextState: VideoTimelineState) => {
 		setDraftState(null);
@@ -1275,12 +1242,26 @@ export function EditVideoClient({
 			if (isOuter) setActiveHandle(edge);
 			const baseState = stateRef.current;
 			const rect = timeline.getBoundingClientRect();
+			const grabbedClip = getTimelineDisplaySegments(baseState).find(
+				(clip) => clip.id === clipId,
+			);
+			if (!grabbedClip || rect.width <= 0) return;
+			// The handle sits beside the edge, not on it: without this, a press
+			// alone would already move the edge by the distance between both.
+			const grabOffset =
+				event.clientX -
+				rect.left -
+				(grabbedClip[edge] / baseState.duration) * rect.width;
 			const restorePlayhead = playheadRef.current;
 			previewWithoutPlayheadRef.current = true;
 			let draftFrameId = 0;
 			let pendingClientX = event.clientX;
 			const getTimeFromClientX = (clientX: number) =>
-				getTimelineSourceTimeFromClientX(clientX, rect, baseState);
+				getTimelineTimeFromClientX(
+					clientX - grabOffset,
+					rect,
+					baseState.duration,
+				);
 			const updateDraft = (clientX: number) => {
 				const time = getTimeFromClientX(clientX);
 				const nextState = trimTimelineClipEdge(baseState, clipId, edge, time);
@@ -1377,7 +1358,7 @@ export function EditVideoClient({
 			if (rect.width <= 0) return;
 
 			const computeTime = (clientX: number) =>
-				getTimelineSourceTimeFromClientX(clientX, rect, stateRef.current);
+				getTimelineTimeFromClientX(clientX, rect, stateRef.current.duration);
 
 			const time = computeTime(event.clientX);
 
@@ -1573,9 +1554,7 @@ export function EditVideoClient({
 		const container = scrollContainerRef.current;
 		if (!container || zoom <= 1 || isTrimming) return;
 		const playheadFraction =
-			timelineDisplayDuration > 0
-				? displayPlayhead / timelineDisplayDuration
-				: 0;
+			timelineDuration > 0 ? clampedPlayhead / timelineDuration : 0;
 		const playheadX = playheadFraction * container.scrollWidth;
 		const visibleStart = container.scrollLeft;
 		const visibleEnd = visibleStart + container.clientWidth;
@@ -1589,7 +1568,7 @@ export function EditVideoClient({
 				behavior: isPlaying ? "auto" : "smooth",
 			});
 		}
-	}, [displayPlayhead, zoom, isPlaying, isTrimming, timelineDisplayDuration]);
+	}, [clampedPlayhead, zoom, isPlaying, isTrimming, timelineDuration]);
 
 	useEffect(() => {
 		const container = scrollContainerRef.current;
@@ -1922,32 +1901,32 @@ export function EditVideoClient({
 									))}
 								</div>
 
-								<div
-									className="pointer-events-none absolute inset-y-0 left-0 bg-black/70"
-									style={{
-										width: `${trimStartPct}%`,
-									}}
-								/>
-								<div
-									className="pointer-events-none absolute inset-y-0 right-0 bg-black/70"
-									style={{
-										width: `${100 - trimEndPct}%`,
-									}}
-								/>
+								{removedRanges.map((range) => {
+									const startPct = getTimePercent(
+										range.start,
+										timelineDuration,
+									);
+									const endPct = getTimePercent(range.end, timelineDuration);
+									return (
+										<div
+											key={`removed-${range.start}`}
+											data-removed-range
+											className="pointer-events-none absolute inset-y-0 bg-gray-5/90"
+											style={{
+												left: `${startPct}%`,
+												width: `${endPct - startPct}%`,
+											}}
+										/>
+									);
+								})}
 
 								{timelineDisplaySegments.map((clip, index) => {
 									const isFirst = index === 0;
 									const isLast = index === timelineDisplaySegments.length - 1;
 									const hasMultipleClips = timelineDisplaySegments.length > 1;
 									const isActive = activeSegmentAtPlayhead?.id === clip.id;
-									const startPct = getTimePercent(
-										clip.displayStart,
-										timelineDisplayDuration,
-									);
-									const endPct = getTimePercent(
-										clip.displayEnd,
-										timelineDisplayDuration,
-									);
+									const startPct = getTimePercent(clip.start, timelineDuration);
+									const endPct = getTimePercent(clip.end, timelineDuration);
 									const widthPct = Math.max(0, endPct - startPct);
 									return (
 										<Fragment key={`clip-${clip.id}`}>
@@ -2053,7 +2032,7 @@ export function EditVideoClient({
 								{timelineDisplaySplitPoints.map((splitPoint, index) => {
 									const positionPercent = getTimePercent(
 										splitPoint.time,
-										timelineDisplayDuration,
+										timelineDuration,
 									);
 									return (
 										<button

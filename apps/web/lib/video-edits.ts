@@ -28,11 +28,6 @@ export type VideoTimelineSegment = VideoEditRange & {
 	selected: boolean;
 };
 
-export type VideoTimelineDisplaySegment = VideoTimelineSegment & {
-	displayStart: number;
-	displayEnd: number;
-};
-
 export type VideoTimelineDisplaySplitPoint = {
 	id: string;
 	time: number;
@@ -64,10 +59,6 @@ function normalizeDuration(duration: number) {
 
 function getSegmentId(start: number, end: number) {
 	return `${roundEditTime(start)}:${roundEditTime(end)}`;
-}
-
-function getDisplayDeletedRanges(state: VideoTimelineState) {
-	return normalizeKeepRanges(state.deletedRanges, state.duration).keepRanges;
 }
 
 export function normalizeKeepRanges(
@@ -470,86 +461,13 @@ export function getTimelineSegments(
 	return segments;
 }
 
-export function getTimelineDisplayDuration(state: VideoTimelineState) {
-	const duration = normalizeDuration(state.duration);
-	const deletedDuration = getDisplayDeletedRanges({
-		...state,
-		duration,
-	}).reduce((total, range) => total + Math.max(0, range.end - range.start), 0);
-	return roundEditTime(Math.max(0, duration - deletedDuration));
-}
-
-export function mapTimelineSourceTimeToDisplayTime(
-	state: VideoTimelineState,
-	sourceTime: number,
-) {
-	const duration = normalizeDuration(state.duration);
-	if (duration <= 0 || !isFiniteNumber(sourceTime)) return 0;
-
-	const time = clampEditTime(sourceTime, 0, duration);
-	let deletedBefore = 0;
-	for (const range of getDisplayDeletedRanges({ ...state, duration })) {
-		if (time <= range.start + EPSILON) break;
-		if (time < range.end - EPSILON) {
-			return roundEditTime(range.start - deletedBefore);
-		}
-		deletedBefore += range.end - range.start;
-	}
-
-	return roundEditTime(Math.max(0, time - deletedBefore));
-}
-
-export function mapTimelineDisplayTimeToSourceTime(
-	state: VideoTimelineState,
-	displayTime: number,
-) {
-	const duration = normalizeDuration(state.duration);
-	const displayDuration = getTimelineDisplayDuration({ ...state, duration });
-	if (duration <= 0 || displayDuration <= 0 || !isFiniteNumber(displayTime)) {
-		return 0;
-	}
-
-	const time = clampEditTime(displayTime, 0, displayDuration);
-	let sourceCursor = 0;
-	let displayCursor = 0;
-	for (const range of getDisplayDeletedRanges({ ...state, duration })) {
-		const keptDuration = Math.max(0, range.start - sourceCursor);
-		const displayEnd = displayCursor + keptDuration;
-		if (time <= displayEnd + EPSILON) {
-			return roundEditTime(
-				clampEditTime(
-					sourceCursor + time - displayCursor,
-					sourceCursor,
-					range.start,
-				),
-			);
-		}
-		sourceCursor = range.end;
-		displayCursor = displayEnd;
-	}
-
-	return roundEditTime(
-		clampEditTime(sourceCursor + time - displayCursor, sourceCursor, duration),
-	);
-}
-
 export function getTimelineDisplaySegments(
 	state: VideoTimelineState,
-): VideoTimelineDisplaySegment[] {
+): VideoTimelineSegment[] {
 	const normalized = normalizeTimelineState(state);
-	const keepRanges = getTimelineKeepRanges(normalized);
-	const segments: VideoTimelineDisplaySegment[] = [];
-	let deletedRangeIndex = 0;
-	let deletedBefore = 0;
+	const segments: VideoTimelineSegment[] = [];
 
-	for (const range of keepRanges) {
-		let deletedRange = normalized.deletedRanges[deletedRangeIndex];
-		while (deletedRange && deletedRange.end <= range.start + EPSILON) {
-			deletedBefore += deletedRange.end - deletedRange.start;
-			deletedRangeIndex++;
-			deletedRange = normalized.deletedRanges[deletedRangeIndex];
-		}
-
+	for (const range of getTimelineKeepRanges(normalized)) {
 		const boundaries = [
 			range.start,
 			...normalized.splitPoints.filter(
@@ -564,16 +482,10 @@ export function getTimelineDisplaySegments(
 			if (end - start < MIN_RANGE_DURATION) continue;
 
 			const id = getSegmentId(start, end);
-			const displayStart = roundEditTime(Math.max(0, start - deletedBefore));
-			const displayEnd = roundEditTime(Math.max(0, end - deletedBefore));
-			if (displayEnd - displayStart < MIN_RANGE_DURATION) continue;
-
 			segments.push({
 				id,
 				start,
 				end,
-				displayStart,
-				displayEnd,
 				deleted: false,
 				selected: normalized.selectedSegmentId === id,
 			});
@@ -581,6 +493,23 @@ export function getTimelineDisplaySegments(
 	}
 
 	return segments;
+}
+
+/** The stretches of the timeline that will not be in the video. */
+export function getTimelineRemovedRanges(
+	state: VideoTimelineState,
+): VideoEditRange[] {
+	const duration = normalizeDuration(state.duration);
+	const removed: VideoEditRange[] = [];
+	let cursor = 0;
+	for (const range of getTimelineKeepRanges(state)) {
+		if (range.start - cursor > EPSILON)
+			removed.push({ start: cursor, end: range.start });
+		cursor = range.end;
+	}
+	if (duration - cursor > EPSILON)
+		removed.push({ start: cursor, end: duration });
+	return removed;
 }
 
 export function getTimelineDisplaySplitPoints(
@@ -613,7 +542,7 @@ export function getTimelineDisplaySplitPoints(
 				point = sortedSplitPoints[splitIndex];
 			}
 		}
-		const time = current.displayEnd;
+		const time = roundEditTime((current.end + next.start) / 2);
 		markers.push({
 			id: `${roundEditTime(time)}:${sourceTimes.map(roundEditTime).join(":")}`,
 			time,
@@ -934,15 +863,29 @@ export function dragSplitForShrink(
 	});
 }
 
+/** The piece an inner clip edge was cut from: the clip cannot grow past it. */
+function getPieceRangeAt(
+	state: VideoTimelineState,
+	edge: "start" | "end",
+	time: number,
+): VideoEditRange {
+	let start = 0;
+	for (const piece of state.pieces ?? []) {
+		const end = roundEditTime(start + piece.end - piece.start);
+		const contains =
+			edge === "start"
+				? time >= start - EPSILON && time < end - EPSILON
+				: time > start + EPSILON && time <= end + EPSILON;
+		if (contains) return { start, end };
+		start = end;
+	}
+	return { start: 0, end: state.duration };
+}
+
 /**
- * Trim a single clip (display segment) from one of its edges, Loom-style.
- *
- * Outer edges (the first clip's left edge, the last clip's right edge) move the
- * global in/out point (`trimStart`/`trimEnd`). Inner edges carve footage off the
- * clip via {@link dragSplitForShrink}, leaving the neighbouring clips untouched.
- * The carve only ever shrinks the clip it belongs to — it can never eat into an
- * adjacent clip — so dragging clip A's right edge and clip B's left edge are
- * independent operations even when A and B touch at a pure split.
+ * Moves one edge of a clip. Inwards it removes footage, which stays on the
+ * timeline as a gap; outwards it brings that footage back, up to the next clip.
+ * The neighbouring clips never move.
  */
 export function trimTimelineClipEdge(
 	state: VideoTimelineState,
@@ -954,53 +897,63 @@ export function trimTimelineClipEdge(
 
 	const normalized = normalizeTimelineState(state);
 	const segments = getTimelineDisplaySegments(normalized);
-	const clip = segments.find((segment) => segment.id === clipId);
+	const index = segments.findIndex((segment) => segment.id === clipId);
+	const clip = segments[index];
 	if (!clip) return state;
 
-	// An outer edge moves the global in/out point ONLY when the clip actually sits
-	// at that boundary. If footage was already carved off the front/back (a
-	// collapsed deletedRange before/after this clip), moving the trim would
-	// un-collapse it and balloon the timeline — so we carve instead, keeping the
-	// display tight like every other clip edge.
-	const movesTrimStart =
-		segments[0]?.id === clipId && clip.start <= normalized.trimStart + EPSILON;
-	const movesTrimEnd =
-		segments[segments.length - 1]?.id === clipId &&
-		clip.end >= normalized.trimEnd - EPSILON;
+	const isStart = edge === "start";
+	const current = isStart ? clip.start : clip.end;
+	const neighbour = segments[isStart ? index - 1 : index + 1];
+	const neighbourEdge = neighbour
+		? isStart
+			? neighbour.end
+			: neighbour.start
+		: null;
+	const piece = getPieceRangeAt(normalized, edge, current);
+	const limit =
+		neighbourEdge === null
+			? isStart
+				? 0
+				: normalized.duration
+			: isStart
+				? Math.max(neighbourEdge, piece.start)
+				: Math.min(neighbourEdge, piece.end);
 
-	if (edge === "start") {
-		if (movesTrimStart) {
-			const target = clampEditTime(
-				sourceTime,
-				0,
-				clip.end - MIN_RANGE_DURATION,
-			);
-			return setTimelineTrim(normalized, target, normalized.trimEnd);
-		}
-		const target = clampEditTime(
-			sourceTime,
-			clip.start,
-			clip.end - MIN_RANGE_DURATION,
-		);
-		if (target - clip.start < MIN_RANGE_DURATION) return normalized;
-		return dragSplitForShrink(normalized, clip.start, target);
-	}
-
-	if (movesTrimEnd) {
-		const target = clampEditTime(
-			sourceTime,
-			clip.start + MIN_RANGE_DURATION,
-			normalized.duration,
-		);
-		return setTimelineTrim(normalized, normalized.trimStart, target);
-	}
-	const target = clampEditTime(
-		sourceTime,
-		clip.start + MIN_RANGE_DURATION,
-		clip.end,
+	let target = roundEditTime(
+		isStart
+			? clampEditTime(sourceTime, limit, clip.end - MIN_RANGE_DURATION)
+			: clampEditTime(sourceTime, clip.start + MIN_RANGE_DURATION, limit),
 	);
-	if (clip.end - target < MIN_RANGE_DURATION) return normalized;
-	return dragSplitForShrink(normalized, clip.end, target);
+	// A gap shorter than the shortest range could not be stored.
+	if (Math.abs(target - limit) < MIN_RANGE_DURATION) target = limit;
+	if (Math.abs(target - current) <= EPSILON) return normalized;
+
+	const gapEdge = neighbourEdge ?? limit;
+	const gapStart = isStart ? gapEdge : Math.min(current, target);
+	const gapEnd = isStart ? Math.max(current, target) : gapEdge;
+	const gap = isStart
+		? { start: gapEdge, end: target }
+		: { start: target, end: gapEdge };
+
+	return normalizeTimelineState({
+		...normalized,
+		trimStart: isStart && !neighbour ? target : normalized.trimStart,
+		trimEnd: !isStart && !neighbour ? target : normalized.trimEnd,
+		splitPoints: [
+			...normalized.splitPoints.filter(
+				(point) => point < gapStart - EPSILON || point > gapEnd + EPSILON,
+			),
+			...(neighbour ? [gap.start, gap.end] : []),
+		],
+		deletedRanges: [
+			...normalized.deletedRanges.filter(
+				(range) =>
+					range.end <= gapStart + EPSILON || range.start >= gapEnd - EPSILON,
+			),
+			...(neighbour && gap.end > gap.start ? [gap] : []),
+		],
+		selectedSegmentId: null,
+	});
 }
 
 export function getTimelineKeepRanges(
