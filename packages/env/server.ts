@@ -188,6 +188,12 @@ function createServerEnv() {
 				.string()
 				.optional()
 				.describe("Comma-separated list of permitted signup domains"),
+			SYMMETRY_TEAM_ORGANIZATION_ID: z
+				.string()
+				.optional()
+				.describe(
+					"Organization that new accounts on its allowed email domain join at sign-up, instead of getting a personal one",
+				),
 			CAP_BLOCKED_SIGNUP_DOMAINS: z
 				.string()
 				.optional()

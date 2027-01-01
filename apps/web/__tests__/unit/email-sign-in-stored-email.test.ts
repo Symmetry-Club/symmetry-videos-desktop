@@ -15,6 +15,7 @@ const env = vi.hoisted(() => ({
 	WEB_URL: "https://cap.example",
 	CAP_ALLOWED_SIGNUP_DOMAINS: undefined as string | undefined,
 	CAP_BLOCKED_SIGNUP_DOMAINS: undefined as string | undefined,
+	SYMMETRY_TEAM_ORGANIZATION_ID: undefined as string | undefined,
 }));
 
 const store = vi.hoisted(() => ({
@@ -69,9 +70,8 @@ vi.mock("@cap/database/emails/otp-email", () => ({
 const { DrizzleAdapter } = await import(
 	"../../../../packages/database/auth/drizzle-adapter"
 );
-const { organizations, users, verificationTokens } = await import(
-	"@cap/database/schema"
-);
+const { organizationMembers, organizations, users, verificationTokens } =
+	await import("@cap/database/schema");
 
 // Equality as utf8mb4_0900_ai_ci compares these values: case and accents are ignored.
 const collationKey = (value: unknown) =>
@@ -535,5 +535,59 @@ describe("normalizeSignInEmail", () => {
 		"a@exam\u0001ple.com",
 	])("refuses %j", (input) => {
 		expect(normalizeSignInEmail(input)).toBeNull();
+	});
+});
+
+describe("who a new account joins at sign-up", () => {
+	const seedTeam = (allowedEmailDomain: string | null) =>
+		rowsOf(organizations).push({
+			id: "team",
+			name: "Team",
+			ownerId: "owner",
+			allowedEmailDomain,
+			tombstoneAt: null,
+		});
+
+	beforeEach(() => {
+		env.SYMMETRY_TEAM_ORGANIZATION_ID = "team";
+	});
+
+	afterEach(() => {
+		env.SYMMETRY_TEAM_ORGANIZATION_ID = undefined;
+	});
+
+	it("puts a teammate nobody had added in the company's organization", async () => {
+		seedTeam("other.example, Company.example");
+
+		const { session } = await signInWithMailedCode("new@company.example");
+
+		expect(rowsOf(organizations).map((row) => row.id)).toEqual(["team"]);
+		expect(rowsOf(organizationMembers)).toMatchObject([
+			{ organizationId: "team", userId: session?.id, role: "member" },
+		]);
+		expect(rowsOf(users)).toMatchObject([
+			{ activeOrganizationId: "team", defaultOrgId: "team" },
+		]);
+	});
+
+	it.each([
+		[
+			"an address outside the organization's domains",
+			"company.example",
+			"team",
+		],
+		["an organization with no domain", null, "team"],
+		["an organization that does not exist", "elsewhere.example", "missing"],
+		["no organization set", "elsewhere.example", undefined],
+	])("keeps a personal organization with %s", async (_case, domain, id) => {
+		env.SYMMETRY_TEAM_ORGANIZATION_ID = id;
+		seedTeam(domain);
+
+		const { session } = await signInWithMailedCode("new@elsewhere.example");
+
+		expect(rowsOf(organizationMembers)).toMatchObject([
+			{ userId: session?.id, role: "owner" },
+		]);
+		expect(rowsOf(organizationMembers)[0]?.organizationId).not.toBe("team");
 	});
 });

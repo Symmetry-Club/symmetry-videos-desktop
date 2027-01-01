@@ -189,6 +189,7 @@ export const authOptions = (
 			_adapter = DrizzleAdapter(db(), {
 				getSsoIdentity: () => validatedSsoIdentity,
 				onUserCreated: hooks?.onUserCreated,
+				teamOrganizationId: serverEnv().SYMMETRY_TEAM_ORGANIZATION_ID,
 			});
 			return _adapter;
 		},
