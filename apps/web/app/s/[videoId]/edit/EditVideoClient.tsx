@@ -1912,7 +1912,7 @@ export function EditVideoClient({
 										<div
 											key={`removed-${range.start}`}
 											data-removed-range
-											className="pointer-events-none absolute inset-y-0 bg-gray-5/90"
+											className="pointer-events-none absolute inset-y-0 bg-gray-5 opacity-90"
 											style={{
 												left: `${startPct}%`,
 												width: `${endPct - startPct}%`,
